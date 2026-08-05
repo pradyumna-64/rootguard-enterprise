@@ -311,5 +311,95 @@ class ImpactVerifyResponse(BaseModel):
     traversal_details: TraversalDetails
 
 
+# --- Business Risk Engine Schemas (Sprint 4.2.4) ---
+class BusinessRiskLevel(str, Enum):
+    NONE = "NONE"
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class RecommendedEscalationLevel(str, Enum):
+    NONE = "NONE"
+    TEAM = "TEAM"
+    MANAGER = "MANAGER"
+    DIRECTOR = "DIRECTOR"
+    EXECUTIVE = "EXECUTIVE"
+
+
+class RiskTrend(str, Enum):
+    INCREASING = "INCREASING"
+    STABLE = "STABLE"
+    DECREASING = "DECREASING"
+
+
+class RiskContributor(BaseModel):
+    factor: str
+    weight: float
+    contribution_score: float
+    description: str
+
+
+class RiskScoreBreakdown(BaseModel):
+    blast_radius_score: float
+    criticality_weight: float
+    entry_point_factor: float
+    multi_flow_factor: float
+    sla_penalty_factor: float
+    raw_unclipped_risk_score: float
+    final_clipped_risk_score: float
+
+
+class BusinessRiskContext(BaseModel):
+    """Immutable DTO capturing business risk evaluation, impact levels, and escalation tiers."""
+
+    evaluation_id: UUID
+    organization_id: UUID
+    environment_id: UUID
+    business_flow_id: Optional[UUID] = None
+    business_flow_name: Optional[str] = None
+    service_id: UUID
+    service_name: str
+
+    health_status: str
+    health_score: float
+    impact_severity: str
+    blast_radius_score: float
+
+    business_risk_score: float = Field(ge=0.0, le=100.0, description="Business risk score 0.0 to 100.0")
+    business_risk_level: BusinessRiskLevel
+    business_priority: str  # P1, P2, P3, P4
+
+    affected_business_capabilities: List[str] = Field(default_factory=list)
+    customer_impact_level: str  # NONE, MINOR, MODERATE, MAJOR, SEVERE
+    operational_impact_level: str  # LOCALIZED, DEGRADED, DISRUPTED, CRITICAL
+
+    risk_contributors: List[RiskContributor] = Field(default_factory=list)
+    recommended_escalation_level: RecommendedEscalationLevel
+
+    risk_trend: RiskTrend = RiskTrend.STABLE
+    risk_delta_5m: float = 0.0
+
+    evaluated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class RiskVerifyRequest(BaseModel):
+    service_id: UUID
+    latency_ms: Optional[float] = 120.0
+    status_code: Optional[int] = 200
+    is_error: Optional[bool] = False
+    reset_window: Optional[bool] = False
+
+
+class RiskVerifyResponse(BaseModel):
+    success: bool = True
+    business_risk_context: BusinessRiskContext
+    score_breakdown: RiskScoreBreakdown
+
+
+
 
 
