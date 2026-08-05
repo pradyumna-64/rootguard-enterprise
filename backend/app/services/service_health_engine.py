@@ -214,8 +214,9 @@ class ServiceHealthEngineService:
             return flow_context.node_sla_latency_ms
 
         service = self.service_repo.get_by_id(flow_context.service_id)
-        if service and service.sla_max_latency_ms is not None and service.sla_max_latency_ms > 0:
-            return float(service.sla_max_latency_ms)
+        service_sla = getattr(service, "sla_max_latency_ms", None) if service else None
+        if service_sla is not None and service_sla > 0:
+            return float(service_sla)
 
         if flow_context.flow_sla_max_latency_ms is not None and flow_context.flow_sla_max_latency_ms > 0:
             return flow_context.flow_sla_max_latency_ms

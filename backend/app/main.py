@@ -15,6 +15,10 @@ from app.core.config import settings
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.db.session import engine, Base
+    import app.models  # ensure all models are registered
+    Base.metadata.create_all(bind=engine)
+
     # Automatically execute Alembic migrations on app startup
     alembic_ini_path = os.path.join(
         os.path.dirname(os.path.dirname(os.path.dirname(__file__))),

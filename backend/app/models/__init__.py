@@ -1,5 +1,6 @@
 """Models Package Initialization."""
 
+from app.models.evidence import IncidentEvidence, IncidentSummary
 from app.models.identity import (
     AuditLog,
     Organization,
@@ -40,4 +41,6 @@ __all__ = [
     "TelemetrySource",
     "TelemetryEvent",
     "DeadLetterTelemetry",
+    "IncidentEvidence",
+    "IncidentSummary",
 ]
