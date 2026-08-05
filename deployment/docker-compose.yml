@@ -1,0 +1,81 @@
+services:
+  # Database Service (PostgreSQL 16)
+  db:
+    image: postgres:16-alpine
+    container_name: rootguard_db
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rootguard_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-rootguard_enterprise}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - rootguard_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-rootguard_enterprise}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Backend Microservice (FastAPI + Python 3.12)
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: rootguard_backend
+    restart: always
+    environment:
+      POSTGRES_SERVER: db
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rootguard_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-rootguard_enterprise}
+      POSTGRES_PORT: 5432
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - rootguard_network
+
+  # Frontend Application (Next.js 15)
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: rootguard_frontend
+    restart: always
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports:
+      - "3000:3000"
+    networks:
+      - rootguard_network
+
+  # Reverse Proxy (Nginx)
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: rootguard_nginx
+    restart: always
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    depends_on:
+      - backend
+      - frontend
+    networks:
+      - rootguard_network
+
+networks:
+  rootguard_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
