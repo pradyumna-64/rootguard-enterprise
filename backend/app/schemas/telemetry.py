@@ -223,4 +223,93 @@ class ServiceHealthVerifyResponse(BaseModel):
     health_context: ServiceHealthContext
 
 
+# --- Impact Analyzer Schemas (Sprint 4.2.3) ---
+class ImpactSeverity(str, Enum):
+    NONE = "NONE"
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class BlastRadiusScope(str, Enum):
+    LOCALIZED = "LOCALIZED"
+    FLOW_LEVEL = "FLOW_LEVEL"
+    MULTI_FLOW = "MULTI_FLOW"
+    SYSTEM_WIDE = "SYSTEM_WIDE"
+
+
+class ImpactTrend(str, Enum):
+    EXPANDING = "EXPANDING"
+    STABLE = "STABLE"
+    CONTRACTING = "CONTRACTING"
+
+
+class TraversalStep(BaseModel):
+    node_id: str
+    depth: int
+    step_type: str  # SOURCE, DOWNSTREAM, UPSTREAM_ENTRY_POINT
+    service_id: Optional[UUID] = None
+    service_name: Optional[str] = None
+
+
+class TraversalDetails(BaseModel):
+    visited_nodes_count: int
+    traversal_depth: int
+    traversal_path: List[TraversalStep] = Field(default_factory=list)
+
+
+class ImpactContext(BaseModel):
+    """Immutable DTO capturing operational blast radius & topology dependency impact."""
+
+    evaluation_id: UUID
+    service_id: UUID
+    service_name: str
+    environment_id: UUID
+    business_flow_id: Optional[UUID] = None
+    business_flow_name: Optional[str] = None
+
+    health_status: str
+    health_score: float
+    sla_status: str
+
+    impact_severity: ImpactSeverity
+    blast_radius_scope: BlastRadiusScope
+    blast_radius_score: float = Field(ge=0.0, le=100.0, description="Blast radius magnitude score 0.0-100.0")
+
+    entry_point_impacted: bool
+    impacted_entry_point_nodes: List[str] = Field(default_factory=list)
+    impacted_downstream_service_ids: List[UUID] = Field(default_factory=list)
+    impacted_downstream_service_names: List[str] = Field(default_factory=list)
+    impacted_upstream_service_ids: List[UUID] = Field(default_factory=list)
+
+    affected_flow_ids: List[UUID] = Field(default_factory=list)
+    affected_flow_names: List[str] = Field(default_factory=list)
+
+    max_downstream_depth: int = 0
+    propagation_factor: float = 1.0
+
+    impact_trend: ImpactTrend = ImpactTrend.STABLE
+    cascade_velocity_rpm: float = 0.0
+
+    analyzed_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ImpactVerifyRequest(BaseModel):
+    service_id: UUID
+    latency_ms: Optional[float] = 120.0
+    status_code: Optional[int] = 200
+    is_error: Optional[bool] = False
+    reset_window: Optional[bool] = False
+
+
+class ImpactVerifyResponse(BaseModel):
+    success: bool = True
+    impact_context: ImpactContext
+    traversal_details: TraversalDetails
+
+
+
 

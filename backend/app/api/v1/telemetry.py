@@ -18,6 +18,9 @@ from app.schemas.telemetry import (
     BusinessFlowMapperVerifyResponse,
     BusinessFlowMappingRequest,
     DeadLetterTelemetryOut,
+    ImpactContext,
+    ImpactVerifyRequest,
+    ImpactVerifyResponse,
     ServiceHealthContext,
     ServiceHealthVerifyRequest,
     ServiceHealthVerifyResponse,
@@ -33,6 +36,7 @@ from app.services.business_flow_mapper import (
     BusinessFlowMapperService,
     ServiceResolutionError,
 )
+from app.services.impact_analyzer import ImpactAnalyzerService
 from app.services.service_health_engine import ServiceHealthEngineService
 from app.services.telemetry_service import TelemetryCollectorService
 
@@ -369,5 +373,74 @@ def verify_service_health_engine(
         success=True,
         health_context=health_context,
     )
+
+
+# --- Impact Analyzer Verification Endpoint (Sprint 4.2.3) ---
+@router.post(
+    "/impact/verify",
+    response_model=ImpactVerifyResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Development Verification Endpoint for Impact Analyzer",
+)
+def verify_impact_analyzer(
+    req: ImpactVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ImpactVerifyResponse:
+    """Interactively evaluate ImpactContext & TraversalDetails for a service."""
+    if not current_user.memberships:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="User must belong to a Workspace/Organization.",
+        )
+    org_id = current_user.memberships[0].organization_id
+
+    from datetime import datetime, timezone
+    from app.models.telemetry import TelemetryEvent
+
+    mock_event = TelemetryEvent(
+        id=UUID("00000000-0000-0000-0000-000000000000"),
+        organization_id=org_id,
+        source_id=UUID("00000000-0000-0000-0000-000000000000"),
+        service_id=req.service_id,
+        event_type="METRIC",
+        metric_name="impact_verification_metric",
+        latency_ms=req.latency_ms or 120.0,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    mapper_svc = BusinessFlowMapperService()
+    try:
+        flow_context: BusinessFlowContext = mapper_svc.map_event(db, mock_event)
+    except ServiceResolutionError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
+
+    if req.reset_window:
+        ServiceHealthEngineService.clear_accumulators()
+
+    health_svc = ServiceHealthEngineService(db)
+    health_context: ServiceHealthContext = health_svc.evaluate_service_health(
+        flow_context=flow_context,
+        latency_ms=req.latency_ms,
+        status_code=req.status_code,
+        is_error=req.is_error,
+    )
+
+    impact_svc = ImpactAnalyzerService()
+    impact_context, traversal_details = impact_svc.analyze_impact(
+        db=db,
+        flow_context=flow_context,
+        health_context=health_context,
+    )
+
+    return ImpactVerifyResponse(
+        success=True,
+        impact_context=impact_context,
+        traversal_details=traversal_details,
+    )
+
 
 
