@@ -1,6 +1,7 @@
 """Pydantic v2 Telemetry Module Schemas."""
 
 from datetime import datetime
+from enum import Enum
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -157,5 +158,69 @@ class BusinessFlowContext(BaseModel):
 class BusinessFlowMapperVerifyResponse(BaseModel):
     success: bool = True
     mapped_context: BusinessFlowContext
+
+
+# --- Service Health Engine Schemas (Sprint 4.2.2) ---
+class ServiceHealthStatus(str, Enum):
+    HEALTHY = "HEALTHY"
+    DEGRADED = "DEGRADED"
+    CRITICAL = "CRITICAL"
+    UNKNOWN = "UNKNOWN"
+
+
+class SLABudgetStatus(str, Enum):
+    COMPLIANT = "COMPLIANT"
+    WARNING = "WARNING"
+    VIOLATED = "VIOLATED"
+
+
+class ScoreTrend(str, Enum):
+    IMPROVING = "IMPROVING"
+    STABLE = "STABLE"
+    DEGRADED = "DEGRADED"
+
+
+class ServiceHealthContext(BaseModel):
+    """Immutable DTO carrying real-time service health & SLA evaluation metrics for downstream engines."""
+
+    service_id: UUID
+    service_name: str
+    environment_id: UUID
+    business_flow_id: Optional[UUID] = None
+    business_flow_name: Optional[str] = None
+
+    health_status: ServiceHealthStatus
+    health_score: float = Field(ge=0.0, le=100.0, description="Smoothed health score 0.0 to 100.0")
+    raw_health_score: float = Field(ge=0.0, le=100.0, description="Instantaneous un-smoothed score")
+    sla_status: SLABudgetStatus
+
+    latency_current_ms: float
+    latency_p95_ms: float
+    error_rate_pct: float
+    throughput_rpm: float
+
+    score_trend: ScoreTrend = ScoreTrend.STABLE
+    score_delta_5m: float = 0.0
+
+    active_violations: List[str] = Field(default_factory=list)
+
+    node_criticality: str
+    evaluated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ServiceHealthVerifyRequest(BaseModel):
+    service_id: UUID
+    latency_ms: Optional[float] = 120.0
+    status_code: Optional[int] = 200
+    is_error: Optional[bool] = False
+    reset_window: Optional[bool] = False
+
+
+class ServiceHealthVerifyResponse(BaseModel):
+    success: bool = True
+    health_context: ServiceHealthContext
+
 
 
