@@ -3,7 +3,7 @@
 from typing import Generator, Optional
 from uuid import UUID
 from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_token
@@ -11,7 +11,8 @@ from app.db.session import SessionLocal
 from app.models.identity import User
 from app.repositories.identity import OrganizationRepository, UserRepository
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
+http_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -24,7 +25,9 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def get_current_user(
-    db: Session = Depends(get_db), token: str = Depends(oauth2_scheme)
+    db: Session = Depends(get_db),
+    token_oauth2: Optional[str] = Depends(oauth2_scheme),
+    token_bearer: Optional[HTTPAuthorizationCredentials] = Depends(http_bearer_scheme),
 ) -> User:
     """Extract and validate JWT access token to retrieve current User."""
     credentials_exception = HTTPException(
@@ -32,6 +35,10 @@ def get_current_user(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    token = token_oauth2 or (token_bearer.credentials if token_bearer else None)
+    if not token:
+        raise credentials_exception
+
     payload = decode_token(token)
     if not payload or payload.get("type") != "access":
         raise credentials_exception

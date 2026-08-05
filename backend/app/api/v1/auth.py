@@ -1,7 +1,7 @@
 """Authentication API Endpoints Router."""
 
-from typing import Optional
-from fastapi import APIRouter, Depends, Header, status
+from typing import Dict, Optional
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
@@ -23,11 +23,36 @@ def register_user(
 
 
 @router.post("/login", response_model=Token)
-def login_user(
-    credentials: UserLogin, db: Session = Depends(get_db)
+async def login_user(
+    request: Request,
+    db: Session = Depends(get_db),
 ) -> Token:
-    """Authenticate user credentials and return access + refresh tokens."""
+    """Authenticate user credentials (supports both JSON and OAuth2 Form Data for Swagger UI)."""
     auth_service = AuthService(db)
+    content_type = request.headers.get("content-type", "").lower()
+
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form = await request.form()
+        email = str(form.get("username", ""))
+        password = str(form.get("password", ""))
+    else:
+        try:
+            body = await request.json()
+            email = str(body.get("email", body.get("username", "")))
+            password = str(body.get("password", ""))
+        except Exception:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid login payload. Send JSON or Form data.",
+            )
+
+    if not email or not password:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Both email/username and password are required.",
+        )
+
+    credentials = UserLogin(email=email, password=password)
     _, token = auth_service.authenticate_user(credentials)
     return token
 
@@ -46,7 +71,7 @@ def logout(
     refresh_in: Optional[RefreshTokenRequest] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> dict[str, str]:
+) -> Dict[str, str]:
     """Revoke user session and refresh token."""
     auth_service = AuthService(db)
     refresh_str = refresh_in.refresh_token if refresh_in else None

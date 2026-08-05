@@ -102,7 +102,7 @@ class TelemetryValidatorService:
                 f"Duplicate event signature detected (trace_id='{req.trace_id}', span_id='{req.span_id}').",
             )
 
-        # 6. Missing Service ID Rule
+        # 6. Service ID & Existence Check
         if not req.service_id:
             return (
                 False,
@@ -110,12 +110,17 @@ class TelemetryValidatorService:
                 "Telemetry event missing mandatory 'service_id' mapping.",
             )
 
-        # 7. Missing Business Flow ID Rule
-        # (Flags or rejects if business_flow_id cannot be derived)
+        service_repo = ServiceRepository(self.db)
+        svc = service_repo.get_by_id(req.service_id)
+        if not svc:
+            return (
+                False,
+                "UNKNOWN_SERVICE",
+                f"Service '{req.service_id}' not found in database.",
+            )
+
+        # 7. Business Flow ID Resolution
         if not req.business_flow_id:
-            # Try to auto-derive business_flow_id from service's environment
-            service_repo = ServiceRepository(self.db)
-            svc = service_repo.get_by_id(req.service_id)
             if svc and svc.environment_id:
                 flow_repo = BusinessFlowRepository(self.db)
                 flows = flow_repo.list_by_environment(svc.environment_id)

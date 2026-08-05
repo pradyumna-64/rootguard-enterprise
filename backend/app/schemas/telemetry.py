@@ -105,3 +105,57 @@ class TelemetryStatsOut(BaseModel):
     validated_events: int
     dead_letter_events: int
     rejection_breakdown: Dict[str, int]
+
+
+# --- Business Flow Mapper Schemas (Sprint 4.2.1) ---
+class BusinessFlowMappingRequest(BaseModel):
+    service_id: UUID
+    event_type: str = Field(default="METRIC")
+    metric_name: Optional[str] = None
+    latency_ms: Optional[float] = None
+    timestamp: Optional[datetime] = None
+
+
+class BusinessFlowContext(BaseModel):
+    """Contextualized Business Flow metadata packaging for downstream BFIE components."""
+
+    event_id: UUID
+    organization_id: UUID
+    source_id: UUID
+
+    environment_id: UUID
+    environment_name: str
+    environment_type: str
+
+    service_id: UUID
+    service_name: str
+    service_type: str
+
+    business_flow_id: UUID
+    business_flow_name: str
+    business_flow_version: int
+    flow_sla_max_latency_ms: float
+
+    associated_flow_ids: List[UUID] = Field(default_factory=list)
+    associated_flow_names: List[str] = Field(default_factory=list)
+
+    node_id: str
+    node_name: str
+    node_criticality: str
+    is_entry_point: bool
+    node_sla_latency_ms: Optional[float] = None
+
+    upstream_node_ids: List[str] = Field(default_factory=list)
+    downstream_node_ids: List[str] = Field(default_factory=list)
+
+    mapping_status: str
+    mapped_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BusinessFlowMapperVerifyResponse(BaseModel):
+    success: bool = True
+    mapped_context: BusinessFlowContext
+
+

@@ -1,6 +1,6 @@
 """Telemetry API Router Endpoints."""
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -14,6 +14,9 @@ from app.repositories.telemetry import (
     TelemetrySourceRepository,
 )
 from app.schemas.telemetry import (
+    BusinessFlowContext,
+    BusinessFlowMapperVerifyResponse,
+    BusinessFlowMappingRequest,
     DeadLetterTelemetryOut,
     TelemetryEventOut,
     TelemetryIngestRequest,
@@ -23,9 +26,13 @@ from app.schemas.telemetry import (
     TelemetrySourceUpdate,
     TelemetryStatsOut,
 )
+from app.services.business_flow_mapper import (
+    BusinessFlowMapperService,
+    ServiceResolutionError,
+)
 from app.services.telemetry_service import TelemetryCollectorService
 
-router = APIRouter(prefix="/telemetry", tags=["Telemetry Stream"])
+router = APIRouter(prefix="/telemetry", tags=["Telemetry Stream", "Telemetry"])
 
 
 # --- Telemetry Ingestion Gateway ---
@@ -249,3 +256,53 @@ def get_telemetry_stats(
         dead_letter_events=dlq_cnt,
         rejection_breakdown=breakdown,
     )
+
+
+# --- Business Flow Mapper Verification Endpoint (Sprint 4.2.1) ---
+@router.post(
+    "/mapper/verify",
+    response_model=BusinessFlowMapperVerifyResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Development Verification Endpoint for Business Flow Mapper",
+)
+def verify_business_flow_mapper(
+    req: BusinessFlowMappingRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BusinessFlowMapperVerifyResponse:
+    """Interactively map a sample service telemetry request to its BusinessFlowContext DTO."""
+    if not current_user.memberships:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="User must belong to a Workspace/Organization.",
+        )
+    org_id = current_user.memberships[0].organization_id
+
+    # Create dummy TelemetryEvent for mapping verification
+    from datetime import datetime, timezone
+    from app.models.telemetry import TelemetryEvent
+
+    mock_event = TelemetryEvent(
+        id=UUID("00000000-0000-0000-0000-000000000000"),
+        organization_id=org_id,
+        source_id=UUID("00000000-0000-0000-0000-000000000000"),
+        service_id=req.service_id,
+        event_type=req.event_type,
+        metric_name=req.metric_name or "verification_metric",
+        latency_ms=req.latency_ms or 100.0,
+        timestamp=req.timestamp or datetime.now(timezone.utc),
+    )
+
+    mapper_svc = BusinessFlowMapperService()
+    try:
+        context: BusinessFlowContext = mapper_svc.map_event(db, mock_event)
+        return BusinessFlowMapperVerifyResponse(
+            success=True,
+            mapped_context=context,
+        )
+    except ServiceResolutionError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e),
+        )
+
