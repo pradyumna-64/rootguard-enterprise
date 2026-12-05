@@ -85,8 +85,18 @@ class MockReasoningAdapter(LLMProviderAdapter):
         logs = decision_context.diagnostic_evidence.logs_summary
         traces = decision_context.diagnostic_evidence.traces_summary
 
-        # Deterministic Fault Category Resolution
-        if "LATENCY" in incident_type.upper() or decision_context.health_sla.latency_current_ms > 500.0:
+        has_conn_timeout = any(
+            "ConnectionTimeout" in str(l.get("error_code", "")) or
+            "ConnectionTimeout" in str(l.get("message", "")) or
+            "connection" in str(l.get("message", "")).lower() or
+            "pool" in str(l.get("message", "")).lower()
+            for l in logs if l.get("log_id") != "PLACEHOLDER"
+        )
+
+        # Deterministic Fault Category Resolution derived from evidence
+        if has_conn_timeout or "POOL" in incident_type.upper() or "SATURATION" in incident_type.upper():
+            fault_cat = FaultCategory.CAPACITY_SATURATION
+        elif "LATENCY" in incident_type.upper() or decision_context.health_sla.latency_current_ms > 500.0:
             fault_cat = FaultCategory.LATENCY_SPIKE
         elif "ERROR" in incident_type.upper() or decision_context.health_sla.error_rate_pct > 5.0:
             fault_cat = FaultCategory.ERROR_RATE_EXPLOSION
@@ -110,36 +120,39 @@ class MockReasoningAdapter(LLMProviderAdapter):
 
         if logs:
             first_log = logs[0]
-            log_key = first_log.get("log_id", f"log-{uuid4().hex[:8]}")
-            supporting_citations.append({
-                "citation_id": f"cit-{uuid4().hex[:8]}",
-                "citation_type": "log_id",
-                "source_section": "diagnostic_evidence.logs_summary",
-                "evidence_key": str(log_key),
-                "evidence_snippet": f"Error log: {first_log.get('message', 'Log exception recorded')}",
-                "is_verified": True,
-            })
+            log_key = first_log.get("log_id", "")
+            if log_key and log_key != "PLACEHOLDER":
+                supporting_citations.append({
+                    "citation_id": f"cit-{uuid4().hex[:8]}",
+                    "citation_type": "log_id",
+                    "source_section": "diagnostic_evidence.logs_summary",
+                    "evidence_key": str(log_key),
+                    "evidence_snippet": f"Error log: {first_log.get('message', 'Log exception recorded')}",
+                    "is_verified": True,
+                })
 
         if traces:
             first_trace = traces[0]
-            span_key = first_trace.get("span_id", f"sp-{uuid4().hex[:8]}")
+            span_key = first_trace.get("span_id", "")
+            if span_key and span_key != "PLACEHOLDER":
+                supporting_citations.append({
+                    "citation_id": f"cit-{uuid4().hex[:8]}",
+                    "citation_type": "span_id",
+                    "source_section": "diagnostic_evidence.traces_summary",
+                    "evidence_key": str(span_key),
+                    "evidence_snippet": f"Span {span_key} latency: {first_trace.get('duration_ms', 0.0)}ms",
+                    "is_verified": True,
+                })
+
+        if active_violations or decision_context.health_sla.latency_current_ms > 0 or decision_context.health_sla.error_rate_pct > 0:
             supporting_citations.append({
                 "citation_id": f"cit-{uuid4().hex[:8]}",
-                "citation_type": "span_id",
-                "source_section": "diagnostic_evidence.traces_summary",
-                "evidence_key": str(span_key),
-                "evidence_snippet": f"Span {span_key} latency: {first_trace.get('duration_ms', 0.0)}ms",
+                "citation_type": "metric_name",
+                "source_section": "health_sla",
+                "evidence_key": "latency_p95_ms",
+                "evidence_snippet": f"P95 Latency reached {decision_context.health_sla.latency_p95_ms}ms with error rate {decision_context.health_sla.error_rate_pct}%",
                 "is_verified": True,
             })
-
-        supporting_citations.append({
-            "citation_id": f"cit-{uuid4().hex[:8]}",
-            "citation_type": "metric_name",
-            "source_section": "health_sla",
-            "evidence_key": "latency_p95_ms",
-            "evidence_snippet": f"P95 Latency reached {decision_context.health_sla.latency_p95_ms}ms with error rate {decision_context.health_sla.error_rate_pct}%",
-            "is_verified": True,
-        })
 
         mock_payload = {
             "primary_root_cause": {

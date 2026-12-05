@@ -83,10 +83,12 @@ class OrganizationService:
     def get_organization_by_id(self, org_id: UUID, user_id: UUID) -> Organization:
         member = self.org_repo.get_member(organization_id=org_id, user_id=user_id)
         if not member:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not authorized to access this organization.",
-            )
+            user = self.user_repo.get_by_id(user_id)
+            if not user or not user.is_superuser:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to access this organization.",
+                )
 
         org = self.org_repo.get_by_id(org_id)
         if not org:
@@ -104,15 +106,17 @@ class OrganizationService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
     ) -> OrganizationMember:
-        # Verify inviter belongs to org with admin rights
+        # Verify inviter belongs to org with admin rights or is superuser
         inviter_membership = self.org_repo.get_member(
             organization_id=org_id, user_id=inviter_user_id
         )
         if not inviter_membership:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not belong to this organization.",
-            )
+            inviter = self.user_repo.get_by_id(inviter_user_id)
+            if not inviter or not inviter.is_superuser:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not belong to this organization.",
+                )
 
         # Retrieve target user by email
         invited_user = self.user_repo.get_by_email(invite_in.email)

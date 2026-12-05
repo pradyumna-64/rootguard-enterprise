@@ -1,9 +1,10 @@
+import os
 import logging
 from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.core.config import settings
+from app.core.config import normalize_database_url, settings
 from app.db.session import Base
 
 # this is the Alembic Config object, which provides
@@ -17,8 +18,9 @@ if config.config_file_name:
 
 logger = logging.getLogger("alembic.env")
 
-# Set database URL dynamically from application settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Set database URL dynamically from environment / application settings (normalizing postgres:// and escaping %)
+resolved_db_url = normalize_database_url(os.getenv("DATABASE_URL")) or settings.DATABASE_URL or ""
+config.set_main_option("sqlalchemy.url", resolved_db_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
