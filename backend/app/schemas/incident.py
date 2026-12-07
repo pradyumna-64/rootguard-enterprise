@@ -38,6 +38,12 @@ class IncidentPriority(str, Enum):
     P4 = "P4"
 
 
+class MetricProvenance(str, Enum):
+    MEASURED_SLIDING_WINDOW = "MEASURED_SLIDING_WINDOW"
+    FALLBACK_SINGLE_EVENT = "FALLBACK_SINGLE_EVENT"
+    UNKNOWN = "UNKNOWN"
+
+
 class CollectionStatus(str, Enum):
     COMPLETE = "COMPLETE"
     COMPLETE_WITH_WARNINGS = "COMPLETE_WITH_WARNINGS"
@@ -73,6 +79,7 @@ class IncidentContext(BaseModel):
     parent_incident_id: Optional[UUID] = None
 
     generated_at: datetime
+    error_rate_provenance: Optional[str] = "UNKNOWN"
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -115,6 +122,7 @@ class IncidentEvidence(BaseModel):
 
 class IncidentGeneratorVerifyRequest(BaseModel):
     service_id: UUID
+    organization_id: Optional[UUID] = None
     latency_ms: Optional[float] = 120.0
     status_code: Optional[int] = 200
     is_error: Optional[bool] = False
@@ -133,6 +141,7 @@ class IncidentGeneratorVerifyResponse(BaseModel):
 
 class EvidenceVerifyRequest(BaseModel):
     service_id: UUID
+    organization_id: Optional[UUID] = None
     latency_ms: Optional[float] = 500.0
     status_code: Optional[int] = 500
     is_error: Optional[bool] = True
@@ -205,6 +214,7 @@ class EvidenceSummary(BaseModel):
 
 class SummaryVerifyRequest(BaseModel):
     service_id: UUID
+    organization_id: Optional[UUID] = None
     latency_ms: Optional[float] = 500.0
     status_code: Optional[int] = 500
     is_error: Optional[bool] = True

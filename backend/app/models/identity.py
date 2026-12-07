@@ -12,6 +12,7 @@ from sqlalchemy import (
     Table,
     Text,
     JSON,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -102,6 +103,9 @@ class Organization(Base):
         String(255), unique=True, index=True, nullable=False
     )
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    is_demo: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=current_utc_time, nullable=False
     )
@@ -123,6 +127,9 @@ class Organization(Base):
     )
     audit_logs: Mapped[List["AuditLog"]] = relationship(
         "AuditLog", back_populates="organization"
+    )
+    api_keys: Mapped[List["ApiKey"]] = relationship(
+        "ApiKey", back_populates="organization", cascade="all, delete-orphan"
     )
 
 
@@ -282,3 +289,52 @@ class AuditLog(Base):
     organization: Mapped[Optional["Organization"]] = relationship(
         "Organization", back_populates="audit_logs"
     )
+
+
+class ApiKey(Base):
+    """ApiKey Entity for authenticating external telemetry agents."""
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=generate_uuid
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    prefix: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    key_hash: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True, nullable=False
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    service_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("services.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=current_utc_time, nullable=False
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    metadata_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(
+        JSON, default=dict, nullable=True
+    )
+
+    # Relationships
+    organization: Mapped["Organization"] = relationship(
+        "Organization", back_populates="api_keys"
+    )
+    service: Mapped[Optional["Service"]] = relationship(
+        "Service", foreign_keys=[service_id]
+    )
+
