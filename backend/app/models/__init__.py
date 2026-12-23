@@ -1,7 +1,9 @@
 """Models Package Initialization."""
 
 from app.models.evidence import IncidentEvidence, IncidentSummary
+from app.models.governance import GovernanceApprovalRequest, GovernanceAuditLog
 from app.models.identity import (
+    ApiKey,
     AuditLog,
     Organization,
     OrganizationMember,
@@ -11,6 +13,7 @@ from app.models.identity import (
     User,
     role_permissions,
 )
+from app.models.incident import IncidentRecord
 from app.models.project_management import (
     BusinessFlow,
     Environment,
@@ -23,8 +26,26 @@ from app.models.telemetry import (
     TelemetryEvent,
     TelemetrySource,
 )
+from app.models.telemetry_job import TelemetryJobRecord
+from app.models.remediation import RemediationExecutionRecord
+
+from app.models.post_mortem import (
+    GuardrailEvaluationRecord,
+    PostMortemRecord,
+    PreventiveGuardrailRecord,
+)
+from app.models.intelligence import (
+    CrossDomainCorrelationRecord,
+    ReliabilityScoreSnapshotRecord,
+)
+from app.models.slo import (
+    ErrorBudgetEvaluationRecord,
+    ReliabilityPolicyRecord,
+    SLODefinitionRecord,
+)
 
 __all__ = [
+    "ApiKey",
     "User",
     "Organization",
     "OrganizationMember",
@@ -43,4 +64,18 @@ __all__ = [
     "DeadLetterTelemetry",
     "IncidentEvidence",
     "IncidentSummary",
+    "IncidentRecord",
+    "GovernanceApprovalRequest",
+    "GovernanceAuditLog",
+    "RemediationExecutionRecord",
+    "TelemetryJobRecord",
+    "PostMortemRecord",
+    "PreventiveGuardrailRecord",
+    "GuardrailEvaluationRecord",
+    "SLODefinitionRecord",
+    "ErrorBudgetEvaluationRecord",
+    "ReliabilityPolicyRecord",
+    "ReliabilityScoreSnapshotRecord",
+    "CrossDomainCorrelationRecord",
 ]
+

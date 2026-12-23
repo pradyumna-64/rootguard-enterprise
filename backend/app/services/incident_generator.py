@@ -85,7 +85,12 @@ class IncidentGeneratorService:
         if risk_context.business_risk_score == 0.0 or health_context.health_score >= 99.9:
             return False, "HEALTHY_NO_INCIDENT", "NO_INCIDENT_REQUIRED", None
 
-        key = (flow_context.environment_id, flow_context.business_flow_id, flow_context.service_id)
+        key = (
+            flow_context.organization_id,
+            flow_context.environment_id,
+            flow_context.business_flow_id,
+            flow_context.service_id,
+        )
 
         # 2. Check 15-Minute Sliding Window Deduplication & Reopen Logic
         with self._cache_lock:
@@ -112,6 +117,64 @@ class IncidentGeneratorService:
                     self._active_incidents[key] = (now_epoch, existing_ctx)
                     logger.info(f"Reopened resolved incident '{existing_ctx.incident_id}' due to re-degradation.")
                     return True, "RISK_THRESHOLD_EXCEEDED", "REOPENED_EXISTING_INCIDENT", existing_ctx
+
+        # Check active incident in database if not found in memory cache
+        if db is not None:
+            try:
+                from app.models.incident import IncidentRecord
+                active_db_inc = (
+                    db.query(IncidentRecord)
+                    .filter(
+                        IncidentRecord.organization_id == flow_context.organization_id,
+                        IncidentRecord.service_id == flow_context.service_id,
+                        IncidentRecord.status.in_(["OPEN", "ACKNOWLEDGED", "INVESTIGATING"]),
+                    )
+                    .order_by(IncidentRecord.created_at.desc(), IncidentRecord.id.desc())
+                    .first()
+                )
+                if active_db_inc:
+                    db_created = active_db_inc.created_at
+                    if db_created and db_created.tzinfo is None:
+                        db_created = db_created.replace(tzinfo=timezone.utc)
+                    time_elapsed = max(0.0, (now_dt - db_created).total_seconds()) if db_created else 0.0
+                    try:
+                        inc_uuid = UUID(active_db_inc.id.replace("INC-", "").split("-")[-1])
+                    except Exception:
+                        inc_uuid = uuid.uuid4()
+
+                    corr_key = f"{flow_context.environment_id}:{flow_context.business_flow_id}:{flow_context.service_id}"
+                    existing_ctx = IncidentContext(
+                        incident_id=inc_uuid,
+                        organization_id=active_db_inc.organization_id,
+                        environment_id=flow_context.environment_id,
+                        business_flow_id=flow_context.business_flow_id,
+                        business_flow_name=flow_context.business_flow_name,
+                        service_id=flow_context.service_id,
+                        service_name=active_db_inc.service_name or flow_context.service_name,
+                        incident_title=active_db_inc.title,
+                        incident_description=active_db_inc.description or "",
+                        incident_type=self._determine_incident_type(health_context, impact_context),
+                        incident_status=IncidentStatus(active_db_inc.status) if hasattr(IncidentStatus, str(active_db_inc.status)) else IncidentStatus.OPEN,
+                        incident_severity=IncidentSeverity(active_db_inc.severity) if hasattr(IncidentSeverity, str(active_db_inc.severity)) else IncidentSeverity.CRITICAL,
+                        incident_priority=IncidentPriority.P1,
+                        business_risk_score=risk_context.business_risk_score,
+                        affected_business_capabilities=list(risk_context.affected_business_capabilities),
+                        impacted_services=[flow_context.service_name],
+                        recommended_owner="Core Platform Operations Team",
+                        correlation_key=corr_key,
+                        generated_at=db_created or now_dt,
+                        error_rate_provenance=getattr(active_db_inc, "error_rate_provenance", "UNKNOWN") or "UNKNOWN",
+                    )
+                    with self._cache_lock:
+                        self._active_incidents[key] = (now_epoch, existing_ctx)
+                        self._correlation_registry[corr_key] = (now_epoch, existing_ctx)
+                    logger.info(
+                        f"Deduplicated against active database incident '{active_db_inc.id}' "
+                        f"for service '{flow_context.service_name}' ({time_elapsed:.1f}s window)."
+                    )
+                    return False, "RISK_THRESHOLD_EXCEEDED", "SUPPRESSED_ACTIVE_INCIDENT_EXISTS", existing_ctx
+            except Exception as db_err:
+                logger.warning(f"Database deduplication check note: {db_err}")
 
         # 3. Determine Severity, Priority & Incident Type
         severity, priority = self._determine_severity_and_priority(

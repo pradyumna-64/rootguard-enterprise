@@ -17,12 +17,32 @@ class TelemetrySourceRepository:
         stmt = select(TelemetrySource).where(TelemetrySource.id == source_id)
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def get_by_id_and_org(
+        self, source_id: UUID, organization_id: UUID
+    ) -> Optional[TelemetrySource]:
+        stmt = select(TelemetrySource).where(
+            TelemetrySource.id == source_id,
+            TelemetrySource.organization_id == organization_id,
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
     def list_by_org(
         self, organization_id: UUID, limit: int = 100
     ) -> List[TelemetrySource]:
         stmt = (
             select(TelemetrySource)
             .where(TelemetrySource.organization_id == organization_id)
+            .order_by(TelemetrySource.created_at.desc())
+            .limit(limit)
+        )
+        return list(self.db.execute(stmt).scalars().all())
+
+    def list_by_orgs(
+        self, organization_ids: List[UUID], limit: int = 100
+    ) -> List[TelemetrySource]:
+        stmt = (
+            select(TelemetrySource)
+            .where(TelemetrySource.organization_id.in_(organization_ids))
             .order_by(TelemetrySource.created_at.desc())
             .limit(limit)
         )
@@ -55,6 +75,27 @@ class TelemetrySourceRepository:
         self.db.commit()
         return True
 
+    def update_in_org(
+        self, source_id: UUID, organization_id: UUID, update_data: Dict[str, Any]
+    ) -> Optional[TelemetrySource]:
+        source = self.get_by_id_and_org(source_id, organization_id)
+        if not source:
+            return None
+        for key, value in update_data.items():
+            if hasattr(source, key) and value is not None and key != "organization_id":
+                setattr(source, key, value)
+        self.db.commit()
+        self.db.refresh(source)
+        return source
+
+    def delete_in_org(self, source_id: UUID, organization_id: UUID) -> bool:
+        source = self.get_by_id_and_org(source_id, organization_id)
+        if not source:
+            return False
+        self.db.delete(source)
+        self.db.commit()
+        return True
+
 
 class TelemetryEventRepository:
     def __init__(self, db: Session):
@@ -62,6 +103,15 @@ class TelemetryEventRepository:
 
     def get_by_id(self, event_id: UUID) -> Optional[TelemetryEvent]:
         stmt = select(TelemetryEvent).where(TelemetryEvent.id == event_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_and_org(
+        self, event_id: UUID, organization_id: UUID
+    ) -> Optional[TelemetryEvent]:
+        stmt = select(TelemetryEvent).where(
+            TelemetryEvent.id == event_id,
+            TelemetryEvent.organization_id == organization_id,
+        )
         return self.db.execute(stmt).scalar_one_or_none()
 
     def list_events(

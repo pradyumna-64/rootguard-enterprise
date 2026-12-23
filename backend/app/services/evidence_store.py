@@ -88,31 +88,50 @@ class EvidenceStoreService:
             "node_criticality": flow_context.node_criticality,
         }
 
-        # Simulated log & trace metadata extraction if empty
-        trace_metadata = [
-            {
-                "trace_id": f"tr-{uuid.uuid4().hex[:16]}",
-                "span_id": f"sp-{uuid.uuid4().hex[:8]}",
-                "parent_span_id": None,
-                "service_name": flow_context.service_name,
-                "operation_name": f"POST /api/v1/{flow_context.service_name.lower()}",
-                "duration_ms": health_context.latency_current_ms,
-                "status_code": 500 if health_context.error_rate_pct > 0 else 200,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ]
+        # Extract log & trace metadata from raw_telemetry_events
+        trace_metadata = []
+        log_metadata = []
 
-        log_metadata = [
-            {
-                "log_id": f"log-{uuid.uuid4().hex[:12]}",
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "service_name": flow_context.service_name,
-                "severity_level": "ERROR" if health_context.health_status == "CRITICAL" else "WARN",
-                "message": f"Service {flow_context.service_name} reported status {health_context.health_status}",
-                "error_code": "ERR_SERVICE_DEGRADATION",
-                "stack_trace_snippet": f"RuntimeError: Health score dropped to {health_context.health_score:.1f}",
-            }
-        ]
+        if events_list:
+            for ev in events_list:
+                payload = ev.get("payload_json") or {}
+                if isinstance(payload, str):
+                    try:
+                        payload = json.loads(payload)
+                    except Exception:
+                        payload = {}
+
+                t_id = ev.get("trace_id")
+                s_id = ev.get("span_id")
+                if t_id or s_id:
+                    trace_metadata.append({
+                        "trace_id": t_id or f"tr-{uuid.uuid4().hex[:16]}",
+                        "span_id": s_id or f"sp-{uuid.uuid4().hex[:8]}",
+                        "parent_span_id": None,
+                        "service_name": payload.get("service_name") or flow_context.service_name,
+                        "operation_name": payload.get("endpoint") or f"POST /api/v1/{flow_context.service_name.lower()}",
+                        "duration_ms": ev.get("latency_ms") or health_context.latency_current_ms,
+                        "status_code": ev.get("status_code") or (500 if health_context.error_rate_pct > 0 else 200),
+                        "timestamp": ev.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                    })
+
+                status_code = ev.get("status_code", 200)
+                exc_class = payload.get("exception_class")
+                err_detail = payload.get("error_detail")
+                tx_id = payload.get("customer_checkout_tx_id")
+                if status_code >= 400 or exc_class or err_detail or (ev.get("error_count") or 0) > 0:
+                    log_msg = err_detail or f"HTTP {status_code} error recorded for service {flow_context.service_name}"
+                    if tx_id:
+                        log_msg += f" [tx_id: {tx_id}]"
+                    log_metadata.append({
+                        "log_id": f"log-{str(ev.get('id', uuid.uuid4()))[:12]}",
+                        "timestamp": ev.get("timestamp") or datetime.now(timezone.utc).isoformat(),
+                        "service_name": payload.get("service_name") or flow_context.service_name,
+                        "severity_level": "ERROR" if status_code >= 500 else "WARN",
+                        "message": log_msg,
+                        "error_code": exc_class or f"HTTP_{status_code}",
+                        "stack_trace_snippet": f"{exc_class}: {err_detail}" if exc_class else f"Error count: {ev.get('error_count', 1)}",
+                    })
 
         # 3. Provenance Metadata
         provenance = {
@@ -133,10 +152,27 @@ class EvidenceStoreService:
         canonical_bytes = json.dumps(payload_data, sort_keys=True).encode("utf-8")
         integrity_hash = hashlib.sha256(canonical_bytes).hexdigest()
 
+        # Ensure all UUID fields are valid python uuid.UUID instances
+        def to_uuid(val: Any) -> Optional[uuid.UUID]:
+            if val is None:
+                return None
+            if isinstance(val, uuid.UUID):
+                return val
+            try:
+                return uuid.UUID(str(val))
+            except Exception:
+                return uuid.UUID(bytes=hashlib.md5(str(val).encode("utf-8")).digest())
+
+        safe_incident_id = to_uuid(incident_context.incident_id) or uuid.uuid4()
+        safe_org_id = to_uuid(flow_context.organization_id) or uuid.uuid4()
+        safe_env_id = to_uuid(flow_context.environment_id) or uuid.uuid4()
+        safe_flow_id = to_uuid(flow_context.business_flow_id)
+        safe_svc_id = to_uuid(flow_context.service_id) or uuid.uuid4()
+
         # 5. Check Append-Only Versioning
         existing_versions = (
             db.query(IncidentEvidenceModel)
-            .filter(IncidentEvidenceModel.incident_id == incident_context.incident_id)
+            .filter(IncidentEvidenceModel.incident_id == str(safe_incident_id))
             .order_by(IncidentEvidenceModel.evidence_version.desc())
             .all()
         )
@@ -152,14 +188,14 @@ class EvidenceStoreService:
         evidence_id = uuid.uuid4()
 
         db_model = IncidentEvidenceModel(
-            evidence_id=evidence_id,
-            incident_id=incident_context.incident_id,
+            evidence_id=str(evidence_id),
+            incident_id=str(safe_incident_id),
             evidence_version=version,
-            parent_evidence_id=parent_evidence_id,
-            organization_id=flow_context.organization_id,
-            environment_id=flow_context.environment_id,
-            business_flow_id=flow_context.business_flow_id,
-            service_id=flow_context.service_id,
+            parent_evidence_id=str(parent_evidence_id) if parent_evidence_id else None,
+            organization_id=str(safe_org_id),
+            environment_id=str(safe_env_id),
+            business_flow_id=str(safe_flow_id) if safe_flow_id else None,
+            service_id=str(safe_svc_id),
             evidence_timestamp=incident_context.generated_at,
             integrity_hash=integrity_hash,
             telemetry_events=events_list,
@@ -200,7 +236,7 @@ class EvidenceStoreService:
         """Retrieve latest IncidentEvidence DTO by incident_id."""
         record = (
             db.query(IncidentEvidenceModel)
-            .filter(IncidentEvidenceModel.incident_id == incident_id)
+            .filter(IncidentEvidenceModel.incident_id == str(incident_id))
             .order_by(IncidentEvidenceModel.evidence_version.desc())
             .first()
         )
@@ -210,7 +246,7 @@ class EvidenceStoreService:
         """List IncidentEvidence DTOs for a service_id."""
         records = (
             db.query(IncidentEvidenceModel)
-            .filter(IncidentEvidenceModel.service_id == service_id)
+            .filter(IncidentEvidenceModel.service_id == str(service_id))
             .order_by(IncidentEvidenceModel.created_at.desc())
             .limit(limit)
             .all()

@@ -7,22 +7,54 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from app.db.session import Base
 
-# Dialect-agnostic JSON type (JSONB for PostgreSQL, JSON for SQLite test suite)
+from sqlalchemy.types import TypeDecorator, String as StringType
+
+class GUID(TypeDecorator):
+    """Platform-independent GUID type.
+    Uses PostgreSQL's UUID type, otherwise uses String(36).
+    """
+    impl = StringType(36)
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(UUID(as_uuid=True))
+        else:
+            return dialect.type_descriptor(StringType(36))
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return value
+        return str(value)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return value
+        if not isinstance(value, uuid.UUID):
+            try:
+                return uuid.UUID(str(value))
+            except Exception:
+                return value
+        return value
+
+# Dialect-agnostic types for cross-database compatibility (PostgreSQL + SQLite test suite)
 JSON_TYPE = JSONB().with_variant(JSON, "sqlite")
+UUID_TYPE = GUID()
+
 
 
 class IncidentEvidence(Base):
     __tablename__ = "incident_evidence"
 
-    evidence_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    incident_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    evidence_id = Column(UUID_TYPE, primary_key=True, default=uuid.uuid4)
+    incident_id = Column(UUID_TYPE, nullable=False, index=True)
     evidence_version = Column(Integer, nullable=False, default=1)
-    parent_evidence_id = Column(UUID(as_uuid=True), ForeignKey("incident_evidence.evidence_id"), nullable=True)
+    parent_evidence_id = Column(UUID_TYPE, ForeignKey("incident_evidence.evidence_id"), nullable=True)
 
-    organization_id = Column(UUID(as_uuid=True), nullable=False, index=True)
-    environment_id = Column(UUID(as_uuid=True), nullable=False)
-    business_flow_id = Column(UUID(as_uuid=True), nullable=True, index=True)
-    service_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    organization_id = Column(UUID_TYPE, nullable=False, index=True)
+    environment_id = Column(UUID_TYPE, nullable=False)
+    business_flow_id = Column(UUID_TYPE, nullable=True, index=True)
+    service_id = Column(UUID_TYPE, nullable=False, index=True)
 
     evidence_timestamp = Column(DateTime(timezone=True), nullable=False)
     integrity_hash = Column(String(64), nullable=False, index=True)
@@ -50,9 +82,9 @@ class IncidentSummary(Base):
 
     __tablename__ = "incident_summaries"
 
-    summary_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    incident_id = Column(UUID(as_uuid=True), nullable=False, index=True)
-    evidence_id = Column(UUID(as_uuid=True), ForeignKey("incident_evidence.evidence_id", ondelete="CASCADE"), nullable=False, index=True)
+    summary_id = Column(UUID_TYPE, primary_key=True, default=uuid.uuid4)
+    incident_id = Column(UUID_TYPE, nullable=False, index=True)
+    evidence_id = Column(UUID_TYPE, ForeignKey("incident_evidence.evidence_id", ondelete="CASCADE"), nullable=False, index=True)
 
     summary_version = Column(Integer, nullable=False, default=1)
     template_version = Column(String(20), nullable=False, default="1.0")

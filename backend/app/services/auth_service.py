@@ -52,6 +52,26 @@ class AuthService:
         )
         created_user = self.user_repo.create(user)
 
+        # Auto-provision dedicated organization for newly registered user
+        from app.models.identity import Organization, OrganizationMember, Role
+        import re
+        raw_org_name = getattr(user_in, "organization_name", None) or f"{user_in.full_name or 'User'}'s Organization"
+        slug_base = re.sub(r'[^a-z0-9]+', '-', raw_org_name.lower()).strip('-')
+        slug = f"{slug_base}-{str(created_user.id)[:8]}"
+        new_org = Organization(name=raw_org_name, slug=slug)
+        self.db.add(new_org)
+        self.db.commit()
+        self.db.refresh(new_org)
+
+        role = Role(name="Owner", code="owner", organization_id=new_org.id)
+        self.db.add(role)
+        self.db.commit()
+        self.db.refresh(role)
+
+        mem = OrganizationMember(user_id=created_user.id, organization_id=new_org.id, role_id=role.id)
+        self.db.add(mem)
+        self.db.commit()
+
         # Enhanced Audit log
         self.audit_repo.log(
             action="USER_REGISTERED",

@@ -6,7 +6,7 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.models.project_management import BusinessFlow, Service, ServiceConnection
-from app.repositories.identity import AuditLogRepository
+from app.repositories.identity import AuditLogRepository, OrganizationRepository, UserRepository
 from app.repositories.project_management import (
     BusinessFlowRepository,
     EnvironmentRepository,
@@ -154,11 +154,54 @@ def get_shopflow_template_graph() -> Dict[str, Any]:
 class BusinessFlowService:
     def __init__(self, db: Session):
         self.db = db
+        self.org_repo = OrganizationRepository(db)
+        self.user_repo = UserRepository(db)
         self.flow_repo = BusinessFlowRepository(db)
         self.env_repo = EnvironmentRepository(db)
         self.service_repo = ServiceRepository(db)
         self.connection_repo = ServiceConnectionRepository(db)
         self.audit_repo = AuditLogRepository(db)
+
+    def _is_authorized_for_org(self, organization_id: UUID, user_id: UUID) -> bool:
+        member = self.org_repo.get_member(organization_id=organization_id, user_id=user_id)
+        if member:
+            return True
+        user = self.user_repo.get_by_id(user_id)
+        return bool(user and user.is_superuser)
+
+    def _verify_environment_access(
+        self,
+        environment_id: UUID,
+        user_id: Optional[UUID] = None,
+        organization_id: Optional[UUID] = None,
+    ) -> UUID:
+        env = self.env_repo.get_by_id(environment_id)
+        if not env:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Environment not found.",
+            )
+
+        env_org_id = self.env_repo.get_organization_id_for_environment(environment_id)
+        if not env_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Environment not found.",
+            )
+
+        if organization_id is not None and env_org_id != organization_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Environment not found.",
+            )
+
+        if user_id is not None and not self._is_authorized_for_org(env_org_id, user_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Environment not found.",
+            )
+
+        return env_org_id
 
     def _sync_graph_nodes_to_services(
         self, environment_id: UUID, graph_layout: Dict[str, Any]
@@ -191,14 +234,16 @@ class BusinessFlowService:
         return graph_layout
 
     def create_business_flow(
-        self, flow_in: BusinessFlowCreate, user_id: UUID
+        self,
+        flow_in: BusinessFlowCreate,
+        user_id: UUID,
+        organization_id: Optional[UUID] = None,
     ) -> BusinessFlow:
-        env = self.env_repo.get_by_id(flow_in.environment_id)
-        if not env:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Environment not found.",
-            )
+        self._verify_environment_access(
+            flow_in.environment_id,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
 
         graph_layout = flow_in.graph_layout_json or {}
         if getattr(flow_in, "template_type", None) == "SHOPFLOW" or (
@@ -235,22 +280,64 @@ class BusinessFlowService:
 
         return created_flow
 
-    def get_flow_by_id(self, flow_id: UUID) -> BusinessFlow:
+    def get_flow_by_id(
+        self,
+        flow_id: UUID,
+        user_id: Optional[UUID] = None,
+        organization_id: Optional[UUID] = None,
+    ) -> BusinessFlow:
         flow = self.flow_repo.get_by_id(flow_id)
         if not flow:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Business Flow not found.",
             )
+
+        flow_org_id = self.flow_repo.get_organization_id_for_business_flow(flow_id)
+        if not flow_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Business Flow not found.",
+            )
+
+        if organization_id is not None and flow_org_id != organization_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Business Flow not found.",
+            )
+
+        if user_id is not None and not self._is_authorized_for_org(flow_org_id, user_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Business Flow not found.",
+            )
+
         return flow
 
-    def list_environment_flows(self, environment_id: UUID) -> List[BusinessFlow]:
+    def list_environment_flows(
+        self,
+        environment_id: UUID,
+        user_id: Optional[UUID] = None,
+        organization_id: Optional[UUID] = None,
+    ) -> List[BusinessFlow]:
+        if user_id is not None or organization_id is not None:
+            self._verify_environment_access(
+                environment_id,
+                user_id=user_id,
+                organization_id=organization_id,
+            )
         return self.flow_repo.list_by_environment(environment_id)
 
     def update_flow(
-        self, flow_id: UUID, flow_in: BusinessFlowUpdate, user_id: UUID
+        self,
+        flow_id: UUID,
+        flow_in: BusinessFlowUpdate,
+        user_id: UUID,
+        organization_id: Optional[UUID] = None,
     ) -> BusinessFlow:
-        flow = self.get_flow_by_id(flow_id)
+        flow = self.get_flow_by_id(
+            flow_id, user_id=user_id, organization_id=organization_id
+        )
 
         if flow_in.name is not None:
             flow.name = flow_in.name
@@ -285,18 +372,60 @@ class BusinessFlowService:
         return flow
 
     def save_graph_layout(
-        self, flow_id: UUID, graph_data: Dict[str, Any], user_id: UUID
+        self,
+        flow_id: UUID,
+        graph_data: Dict[str, Any],
+        user_id: UUID,
+        organization_id: Optional[UUID] = None,
     ) -> BusinessFlow:
-        flow = self.get_flow_by_id(flow_id)
+        flow = self.get_flow_by_id(
+            flow_id, user_id=user_id, organization_id=organization_id
+        )
         synced_graph = self._sync_graph_nodes_to_services(flow.environment_id, graph_data)
         flow.version += 1
         flow.updated_by = user_id
         return self.flow_repo.update_graph(flow, synced_graph)
 
     def create_connection(
-        self, conn_in: ServiceConnectionCreate, user_id: UUID
+        self,
+        conn_in: ServiceConnectionCreate,
+        user_id: UUID,
+        organization_id: Optional[UUID] = None,
     ) -> ServiceConnection:
-        flow = self.get_flow_by_id(conn_in.business_flow_id)
+        flow = self.get_flow_by_id(
+            conn_in.business_flow_id,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
+        flow_org_id = self.flow_repo.get_organization_id_for_business_flow(flow.id)
+
+        src_svc = self.service_repo.get_by_id(conn_in.source_service_id)
+        if not src_svc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Source service not found.",
+            )
+        src_org_id = self.service_repo.get_organization_id_for_service(conn_in.source_service_id)
+
+        tgt_svc = self.service_repo.get_by_id(conn_in.target_service_id)
+        if not tgt_svc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target service not found.",
+            )
+        tgt_org_id = self.service_repo.get_organization_id_for_service(conn_in.target_service_id)
+
+        if (
+            src_svc.environment_id != flow.environment_id
+            or tgt_svc.environment_id != flow.environment_id
+            or src_org_id != flow_org_id
+            or tgt_org_id != flow_org_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Services in connection must belong to the same environment and organization as the business flow.",
+            )
+
         conn = ServiceConnection(
             business_flow_id=conn_in.business_flow_id,
             source_service_id=conn_in.source_service_id,
@@ -306,9 +435,28 @@ class BusinessFlowService:
         )
         return self.connection_repo.create(conn)
 
-    def list_flow_connections(self, business_flow_id: UUID) -> List[ServiceConnection]:
+    def list_flow_connections(
+        self,
+        business_flow_id: UUID,
+        user_id: Optional[UUID] = None,
+        organization_id: Optional[UUID] = None,
+    ) -> List[ServiceConnection]:
+        self.get_flow_by_id(
+            business_flow_id,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         return self.connection_repo.list_by_flow(business_flow_id)
 
-    def delete_flow(self, flow_id: UUID, user_id: UUID) -> None:
-        flow = self.get_flow_by_id(flow_id)
+    def delete_flow(
+        self,
+        flow_id: UUID,
+        user_id: UUID,
+        organization_id: Optional[UUID] = None,
+    ) -> None:
+        flow = self.get_flow_by_id(
+            flow_id,
+            user_id=user_id,
+            organization_id=organization_id,
+        )
         self.flow_repo.delete(flow)

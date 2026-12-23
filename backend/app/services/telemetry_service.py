@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple, Any
 from uuid import UUID
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.models.telemetry import DeadLetterTelemetry, TelemetryEvent, TelemetrySource
@@ -119,10 +120,40 @@ class TelemetryValidatorService:
                 f"Service '{req.service_id}' not found in database.",
             )
 
-        # 7. Business Flow ID Resolution
-        if not req.business_flow_id:
+        # Service Ownership Check (RG-TEN-002)
+        service_org_id = service_repo.get_organization_id_for_service(req.service_id)
+        if service_org_id is None or str(service_org_id) != str(org_id):
+            return (
+                False,
+                "TENANT_OWNERSHIP_MISMATCH",
+                f"Service '{req.service_id}' does not belong to organization '{org_id}'.",
+            )
+
+        # 7. Business Flow ID Resolution & Validation
+        flow_repo = BusinessFlowRepository(self.db)
+        if req.business_flow_id:
+            flow = flow_repo.get_by_id(req.business_flow_id)
+            if not flow:
+                return (
+                    False,
+                    "INVALID_BUSINESS_FLOW",
+                    f"Business flow '{req.business_flow_id}' not found in database.",
+                )
+            flow_org_id = flow_repo.get_organization_id_for_business_flow(req.business_flow_id)
+            if flow_org_id is None or str(flow_org_id) != str(org_id):
+                return (
+                    False,
+                    "TENANT_OWNERSHIP_MISMATCH",
+                    f"Business flow '{req.business_flow_id}' does not belong to organization '{org_id}'.",
+                )
+            if flow.environment_id != svc.environment_id:
+                return (
+                    False,
+                    "CROSS_ENVIRONMENT_BUSINESS_FLOW",
+                    f"Business flow '{req.business_flow_id}' belongs to environment '{flow.environment_id}', not service environment '{svc.environment_id}'.",
+                )
+        else:
             if svc and svc.environment_id:
-                flow_repo = BusinessFlowRepository(self.db)
                 flows = flow_repo.list_by_environment(svc.environment_id)
                 if flows:
                     req.business_flow_id = flows[0].id
@@ -182,8 +213,11 @@ class TelemetryCollectorService:
         self.validator = TelemetryValidatorService(db)
         self.normalizer = TelemetryNormalizerService(db)
 
-    def ingest(
-        self, req: TelemetryIngestRequest, organization_id: UUID
+    async def ingest(
+        self,
+        req: TelemetryIngestRequest,
+        organization_id: UUID,
+        request_id: Optional[str] = None,
     ) -> TelemetryIngestResponse:
         # Verify TelemetrySource exists
         source = self.source_repo.get_by_id(req.source_id)
@@ -220,9 +254,27 @@ class TelemetryCollectorService:
                 validation_rule_code="MALFORMED_PAYLOAD",
             )
 
+        # Telemetry Source Ownership Check (RG-TEN-002)
+        if str(source.organization_id) != str(organization_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Telemetry source '{req.source_id}' does not belong to organization '{organization_id}'.",
+            )
+
         # Validate Ingest Payload
         is_valid, rule_code, reason = self.validator.validate(req, organization_id)
         if not is_valid:
+            if rule_code == "TENANT_OWNERSHIP_MISMATCH":
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=reason or "Tenant ownership validation failure.",
+                )
+            if rule_code in ("INVALID_BUSINESS_FLOW", "CROSS_ENVIRONMENT_BUSINESS_FLOW"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=reason or "Business flow validation failure.",
+                )
+
             dlq_record = DeadLetterTelemetry(
                 organization_id=organization_id,
                 source_id=req.source_id,
@@ -240,8 +292,124 @@ class TelemetryCollectorService:
 
         # Normalize and Persist Event
         event = self.normalizer.normalize_and_store(req, organization_id)
+        event_id = event.id
+
+        # Sprint F5.13 Simulated Advisory Guardrail Evaluator
+        try:
+            from app.services.guardrail_service import GuardrailService
+            GuardrailService.evaluate_telemetry_event_advisory(
+                db=self.db,
+                organization_id=organization_id,
+                telemetry_event=event,
+            )
+        except Exception:
+            pass
+
+        # Sprint F5.11 Asynchronous Task Enqueue
+        import logging
+        from app.models.telemetry_job import TelemetryJobRecord
+        from app.services.task_queue import (
+            QueueUnavailableException,
+            get_task_queue_service,
+        )
+        from app.core.config import settings
+        from app.workers.telemetry_worker import process_telemetry_closed_loop
+
+        logger = logging.getLogger(__name__)
+
+        job_rec = TelemetryJobRecord(
+            event_id=event_id,
+            organization_id=organization_id,
+            status="QUEUED",
+            stage="HEALTH_CHECK",
+        )
+        self.db.add(job_rec)
+        self.db.commit()
+
+        queue_svc = get_task_queue_service()
+        is_async_enabled = getattr(settings, "ENABLE_ASYNC_WORKERS", False)
+
+        if is_async_enabled:
+            try:
+                queued = await queue_svc.enqueue_telemetry_job(
+                    event_id,
+                    organization_id,
+                    req.latency_ms,
+                    req.status_code,
+                    req.error_count,
+                    trace_id=req.trace_id,
+                    request_id=request_id,
+                )
+                if not queued:
+                    raise QueueUnavailableException(
+                        "Telemetry queue did not confirm job acceptance."
+                    )
+            except QueueUnavailableException:
+                # Roll back / remove unaccepted event & job so subsequent retries with the same
+                # trace_id/span_id are never falsely rejected as DUPLICATE_EVENT -> DLQ.
+                try:
+                    self.db.rollback()
+                    unaccepted_job = (
+                        self.db.query(TelemetryJobRecord)
+                        .filter(TelemetryJobRecord.id == job_rec.id)
+                        .first()
+                    )
+                    if unaccepted_job is not None:
+                        self.db.delete(unaccepted_job)
+                    unaccepted_event = (
+                        self.db.query(TelemetryEvent)
+                        .filter(TelemetryEvent.id == event_id)
+                        .first()
+                    )
+                    if unaccepted_event is not None:
+                        self.db.delete(unaccepted_event)
+                    self.db.commit()
+                except Exception as cleanup_err:
+                    self.db.rollback()
+                    logger.error(
+                        "Failed to clean up unaccepted telemetry event_id=%s after queue failure: %s",
+                        event_id,
+                        type(cleanup_err).__name__,
+                    )
+                raise
+        else:
+            # Local Dev / Test Fallback: execute worker synchronously and fail explicitly on error
+            try:
+                processed_ok = await process_telemetry_closed_loop(
+                    {},
+                    str(event_id),
+                    str(organization_id),
+                    req.latency_ms,
+                    req.status_code,
+                    req.error_count,
+                    db=self.db,
+                )
+            except Exception as sync_err:
+                try:
+                    self.db.rollback()
+                except Exception:
+                    pass
+                logger.error(
+                    "Synchronous fallback telemetry processing raised exception for event_id=%s trace_id=%s: %s",
+                    event_id,
+                    req.trace_id,
+                    type(sync_err).__name__,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Telemetry processing failed during synchronous execution.",
+                ) from sync_err
+
+            if not processed_ok:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Telemetry processing failed during synchronous execution.",
+                )
+
         return TelemetryIngestResponse(
             status="ACCEPTED",
-            event_id=event.id,
-            message="Telemetry event successfully validated, normalized, and ingested.",
+            event_id=event_id,
+            message="Telemetry event successfully validated, normalized, and queued for closed-loop processing.",
+            trace_id=req.trace_id,
+            request_id=request_id,
         )

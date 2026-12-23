@@ -306,9 +306,9 @@ class EvidenceSummarizerService:
         steps.append("PERSIST_SUMMARY")
         if self.db_session:
             summary_model = IncidentSummary(
-                summary_id=summary_dto.summary_id,
-                incident_id=summary_dto.incident_id,
-                evidence_id=summary_dto.evidence_id,
+                summary_id=str(summary_dto.summary_id),
+                incident_id=str(summary_dto.incident_id),
+                evidence_id=str(summary_dto.evidence_id),
                 summary_version=summary_dto.summary_version,
                 template_version=summary_dto.template_version,
                 executive_summary=summary_dto.executive_summary,

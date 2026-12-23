@@ -99,6 +99,8 @@ class TelemetryIngestResponse(BaseModel):
     dead_letter_id: Optional[UUID] = None
     message: str
     validation_rule_code: Optional[str] = None
+    trace_id: Optional[str] = None
+    request_id: Optional[str] = None
 
 
 class TelemetryStatsOut(BaseModel):
@@ -398,6 +400,55 @@ class RiskVerifyResponse(BaseModel):
     success: bool = True
     business_risk_context: BusinessRiskContext
     score_breakdown: RiskScoreBreakdown
+
+
+# --- External API Key Submission Schemas ---
+
+class TelemetrySubmitRequest(BaseModel):
+    """External telemetry submission schema authenticated via X-API-Key.
+
+    Organization context is strictly resolved from the authenticated key, NOT trusted from the payload.
+    """
+    service_name: Optional[str] = Field(None, max_length=128, description="Target service name")
+    service_id: Optional[UUID] = Field(None, description="Target service UUID")
+    event_type: str = Field("LOG", description="METRIC, TRACE, LOG, or SYNTHETIC")
+    metric_name: Optional[str] = Field(None, max_length=128, description="Name of the metric if METRIC event")
+    metric_value: Optional[float] = Field(None, description="Quantitative value of the metric")
+    unit: Optional[str] = Field("ms", max_length=32, description="Unit of measurement")
+    latency_ms: Optional[float] = Field(None, ge=0.0, le=3600000.0, description="Response duration in milliseconds (0 to 3,600,000)")
+    status_code: Optional[int] = Field(None, ge=100, le=599, description="HTTP status code (100 to 599)")
+    error_count: Optional[int] = Field(None, ge=0, description="Error counter (>= 0)")
+    request_count: Optional[int] = Field(1, ge=1, le=1000000, description="Total requests represented (>= 1)")
+    trace_id: Optional[str] = Field(None, max_length=128, description="Distributed correlation trace ID")
+    span_id: Optional[str] = Field(None, max_length=128, description="Distributed span ID")
+    message: Optional[str] = Field(None, max_length=8192, description="Log message or event description")
+    level: Optional[str] = Field("INFO", max_length=16, description="Log level: INFO, WARN, ERROR, DEBUG")
+    timestamp: Optional[datetime] = Field(None, description="Event occurrence time (defaults to server receive time)")
+    payload: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Arbitrary structured metadata")
+
+    @field_validator("event_type")
+    @classmethod
+    def validate_event_type(cls, v: str) -> str:
+        valid = {"METRIC", "TRACE", "LOG", "SYNTHETIC"}
+        v_upper = v.strip().upper()
+        if v_upper not in valid:
+            raise ValueError(f"Invalid event_type '{v}'. Must be one of: {', '.join(sorted(valid))}")
+        return v_upper
+
+
+class TelemetrySubmitResponse(BaseModel):
+    """Response returned upon accepting external telemetry via API key."""
+
+    status: str = Field("ACCEPTED", description="Submission status")
+    event_id: Optional[str] = Field(None, description="Generated telemetry event ID")
+    organization_id: str = Field(..., description="Resolved tenant organization ID")
+    service_id: str = Field(..., description="Resolved target service ID")
+    event_type: str = Field(..., description="Normalized event type")
+    timestamp: str = Field(..., description="Timestamp of the ingested event")
+    message: str = Field("Telemetry accepted for processing", description="Status message")
+    trace_id: Optional[str] = Field(None, description="Preserved trace correlation ID")
+    request_id: Optional[str] = Field(None, description="Preserved HTTP request correlation ID")
+
 
 
 

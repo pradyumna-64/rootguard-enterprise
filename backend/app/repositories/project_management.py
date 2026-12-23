@@ -50,6 +50,25 @@ class EnvironmentRepository:
         stmt = select(Environment).where(Environment.id == env_id)
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def get_organization_id_for_environment(self, env_id: UUID) -> Optional[UUID]:
+        """Resolve authoritative organization ID for environment via Project join."""
+        stmt = (
+            select(Project.organization_id)
+            .select_from(Environment)
+            .join(Project, Environment.project_id == Project.id)
+            .where(Environment.id == env_id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_and_org(self, env_id: UUID, organization_id: UUID) -> Optional[Environment]:
+        """Retrieve environment by ID only if it belongs to the given organization."""
+        stmt = (
+            select(Environment)
+            .join(Project, Environment.project_id == Project.id)
+            .where(Environment.id == env_id, Project.organization_id == organization_id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
     def list_by_project(self, project_id: UUID) -> List[Environment]:
         stmt = select(Environment).where(Environment.project_id == project_id)
         return list(self.db.execute(stmt).scalars().all())
@@ -76,6 +95,17 @@ class ServiceRepository:
 
     def get_by_id(self, service_id: UUID) -> Optional[Service]:
         stmt = select(Service).where(Service.id == service_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_organization_id_for_service(self, service_id: UUID) -> Optional[UUID]:
+        """Resolve authoritative organization ID for service via Environment -> Project join."""
+        stmt = (
+            select(Project.organization_id)
+            .select_from(Service)
+            .join(Environment, Service.environment_id == Environment.id)
+            .join(Project, Environment.project_id == Project.id)
+            .where(Service.id == service_id)
+        )
         return self.db.execute(stmt).scalar_one_or_none()
 
     def list_by_environment(self, environment_id: UUID) -> List[Service]:
@@ -107,6 +137,28 @@ class BusinessFlowRepository:
             select(BusinessFlow)
             .options(joinedload(BusinessFlow.connections))
             .where(BusinessFlow.id == flow_id)
+        )
+        return self.db.execute(stmt).unique().scalar_one_or_none()
+
+    def get_organization_id_for_business_flow(self, flow_id: UUID) -> Optional[UUID]:
+        """Resolve authoritative organization ID for business flow via Environment -> Project join."""
+        stmt = (
+            select(Project.organization_id)
+            .select_from(BusinessFlow)
+            .join(Environment, BusinessFlow.environment_id == Environment.id)
+            .join(Project, Environment.project_id == Project.id)
+            .where(BusinessFlow.id == flow_id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_id_and_org(self, flow_id: UUID, organization_id: UUID) -> Optional[BusinessFlow]:
+        """Retrieve business flow by ID only if it belongs to the given organization."""
+        stmt = (
+            select(BusinessFlow)
+            .join(Environment, BusinessFlow.environment_id == Environment.id)
+            .join(Project, Environment.project_id == Project.id)
+            .options(joinedload(BusinessFlow.connections))
+            .where(BusinessFlow.id == flow_id, Project.organization_id == organization_id)
         )
         return self.db.execute(stmt).unique().scalar_one_or_none()
 

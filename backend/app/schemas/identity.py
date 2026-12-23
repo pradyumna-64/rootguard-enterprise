@@ -91,6 +91,7 @@ class OrganizationOut(OrganizationBase):
     id: UUID
     slug: str
     is_active: bool
+    is_demo: bool = False
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
 
