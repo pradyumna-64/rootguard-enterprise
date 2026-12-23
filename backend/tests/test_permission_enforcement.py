@@ -470,8 +470,14 @@ def test_foreign_tenant_incident_mutation(client: TestClient, db_session: Sessio
     assert inc_a.severity == "HIGH"
 
 
-def test_authorized_remediation_retry(client: TestClient, db_session: Session):
+def test_authorized_remediation_retry(client: TestClient, db_session: Session, monkeypatch):
     """Test 12: Authorized user with remediation:execute permission can retry failed remediation."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        "app.workers.remediation_worker.process_remediation_execution_closed_loop",
+        AsyncMock(return_value=True),
+    )
     token, user = create_test_user(client, db_session, "rem_op_auth")
     org = create_test_org(db_session, "Remediation Org Auth")
     assign_role_with_permissions(db_session, user, org, "operator", ["remediation:execute"])
@@ -1362,8 +1368,14 @@ def test_cross_domain_permission_inheritance_denied(client: TestClient, db_sessi
     assert guardrail.status == "PROPOSED"
 
 
-def test_existing_authorized_administrators_retain_full_operational_access(client: TestClient, db_session: Session):
+def test_existing_authorized_administrators_retain_full_operational_access(client: TestClient, db_session: Session, monkeypatch):
     """Test 29: Existing authorized administrator (org_admin / owner) retains full cross-domain operational access."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(
+        "app.workers.remediation_worker.process_remediation_execution_closed_loop",
+        AsyncMock(return_value=True),
+    )
     token, user = create_test_user(client, db_session, "admin_full_access")
     org = create_test_org(db_session, "Admin Full Access Org")
     assign_role_with_permissions(db_session, user, org, "admin")

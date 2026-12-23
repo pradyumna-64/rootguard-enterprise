@@ -83,8 +83,16 @@ def setup_telemetry_source_and_service(db_session: Session, org_id: str) -> tupl
     return str(source.id), str(svc.id)
 
 
-def test_e2e_positive_closed_loop_remediation_execution(client: TestClient, db_session: Session):
+def test_e2e_positive_closed_loop_remediation_execution(
+    client: TestClient, db_session: Session, monkeypatch
+):
     """Test 1 (Positive Path): Telemetry SLA breach -> Incident -> Governance APPROVE -> Simulated Remediation -> Health >= 80 -> RESOLVED."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    import app.api.v1.governance as governance_module
+    import app.workers.remediation_worker as remediation_worker
+    from app.models.telemetry import TelemetryEvent
+
     token, org_id, user = get_auth_token_and_org(client, db_session)
     source_id, svc_id = setup_telemetry_source_and_service(db_session, org_id)
     IncidentGeneratorService.clear_cache()
@@ -112,7 +120,24 @@ def test_e2e_positive_closed_loop_remediation_execution(client: TestClient, db_s
     assert gov_req is not None
     assert gov_req.status == "PENDING"
 
-    # 2. Human APPROVE Decision
+    # 2. Human APPROVE Decision (capture dispatch so fresh healthy telemetry can precede verification)
+    real_worker = remediation_worker.process_remediation_execution_closed_loop
+    dispatched_calls = []
+
+    def _capture_dispatch(ctx, execution_id_str, org_id_str, **kwargs):
+        dispatched_calls.append((execution_id_str, org_id_str))
+
+        async def _noop() -> bool:
+            return True
+
+        return _noop()
+
+    monkeypatch.setattr(
+        governance_module,
+        "process_remediation_execution_closed_loop",
+        _capture_dispatch,
+    )
+
     decision_res = client.post(
         f"/api/v1/governance/requests/{gov_req.id}/decision",
         headers=headers,
@@ -124,6 +149,29 @@ def test_e2e_positive_closed_loop_remediation_execution(client: TestClient, db_s
     )
     assert decision_res.status_code == 200
     assert decision_res.json()["status"] == "APPROVED"
+    assert len(dispatched_calls) == 1
+
+    # Persist genuine healthy telemetry strictly later than execution start, then execute real worker
+    healthy_event = TelemetryEvent(
+        organization_id=uuid.UUID(org_id),
+        source_id=uuid.UUID(source_id),
+        service_id=uuid.UUID(svc_id),
+        event_type="METRIC",
+        metric_name="http_request_duration",
+        latency_ms=40.0,
+        status_code=200,
+        error_count=0,
+        payload_json={"service_name": "payment-gateway"},
+        timestamp=datetime.now(timezone.utc) + timedelta(seconds=10),
+    )
+    db_session.add(healthy_event)
+    db_session.commit()
+
+    dispatched_exec_id, dispatched_org_id = dispatched_calls[0]
+    worker_ok = asyncio.run(
+        real_worker({}, dispatched_exec_id, dispatched_org_id, db=db_session)
+    )
+    assert worker_ok is True
 
     # 3. Verify RemediationExecutionRecord created and completed with SUCCESS
     exec_rec = db_session.query(RemediationExecutionRecord).filter(RemediationExecutionRecord.governance_request_id == gov_req.id).first()

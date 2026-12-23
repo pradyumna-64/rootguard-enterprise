@@ -258,7 +258,7 @@ def test_api_key_crud_lifecycle_via_api(client: TestClient, db_session: Session,
         assert "successfully revoked" in del_data["message"].lower()
 
         # Check in DB
-        db_key = db_session.query(ApiKey).filter(ApiKey.id == key_id).first()
+        db_key = db_session.query(ApiKey).filter(ApiKey.id == uuid.UUID(key_id)).first()
         assert db_key.is_active is False
 
     finally:
@@ -293,7 +293,7 @@ def test_api_key_audit_trail_logging(client: TestClient, db_session: Session, te
                 GovernanceAuditLog.organization_id == test_setup["org1"].id,
                 GovernanceAuditLog.event_type == "API_KEY_CREATED",
             )
-            .order_by(GovernanceAuditLog.created_at.desc())
+            .order_by(GovernanceAuditLog.timestamp.desc())
             .first()
         )
         assert audit_entry is not None
@@ -310,7 +310,7 @@ def test_api_key_audit_trail_logging(client: TestClient, db_session: Session, te
                 GovernanceAuditLog.organization_id == test_setup["org1"].id,
                 GovernanceAuditLog.event_type == "API_KEY_REVOKED",
             )
-            .order_by(GovernanceAuditLog.created_at.desc())
+            .order_by(GovernanceAuditLog.timestamp.desc())
             .first()
         )
         assert audit_revoke is not None
@@ -363,7 +363,7 @@ def test_telemetry_submit_with_valid_api_key(client: TestClient, db_session: Ses
     assert data["event_id"] is not None
 
     # Verify database persistence
-    event = db_session.query(TelemetryEvent).filter(TelemetryEvent.id == data["event_id"]).first()
+    event = db_session.query(TelemetryEvent).filter(TelemetryEvent.id == uuid.UUID(data["event_id"])).first()
     assert event is not None
     assert event.organization_id == test_setup["org1"].id
     assert event.service_id == test_setup["svc1_a"].id
@@ -409,7 +409,7 @@ def test_telemetry_submit_pii_sanitization_persisted(client: TestClient, db_sess
     assert res.status_code == 202
     event_id = res.json()["event_id"]
 
-    event = db_session.query(TelemetryEvent).filter(TelemetryEvent.id == event_id).first()
+    event = db_session.query(TelemetryEvent).filter(TelemetryEvent.id == uuid.UUID(event_id)).first()
     assert event is not None
 
     # Check that message was sanitized
