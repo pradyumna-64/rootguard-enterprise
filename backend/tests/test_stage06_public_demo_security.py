@@ -11,6 +11,7 @@ Uses in-memory SQLite `db_session`, `Settings(_env_file=None)`, and `_run_async`
 TestClient or ASGITransport loopback sockets.
 """
 
+from datetime import datetime, timedelta, timezone
 import logging
 from types import SimpleNamespace
 import uuid
@@ -45,12 +46,13 @@ import app.main as app_main
 from app.api.deps import (
     RequirePermission,
     get_api_key_context,
+    has_demo_viewer_restriction,
     resolve_authorized_organization_id,
 )
 from app.core.config import Settings, validate_demo_account_settings
 from app.core.security import get_password_hash, verify_password
 from app.models.governance import GovernanceApprovalRequest, GovernanceAuditLog
-from app.models.identity import Organization, OrganizationMember, Role, User
+from app.models.identity import Organization, OrganizationMember, Permission, Role, User
 from app.models.incident import IncidentRecord
 from app.models.intelligence import (
     CrossDomainCorrelationRecord,
@@ -1666,6 +1668,8 @@ def test_intelligence_overview_and_correlations_are_strictly_read_only_for_demo_
         effective_burn_rate=20.0,
         previous_budget_status="AT_RISK",
         budget_status="BREACHING",
+        evaluated_at=(ctx["eval"].evaluated_at or datetime.now(timezone.utc))
+        + timedelta(seconds=10),
     )
     ctx["guardrail"].status = "ACTIVE"
     ctx["incident"].status = "OPEN"
@@ -1872,3 +1876,783 @@ def test_ready_endpoint_masks_raw_database_exception_details(db_session, caplog)
         "postgresql",
     ):
         assert sensitive not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# F. Hardened Demo Role Scope, Permission Cleanup, and Cross-Org Role Checks
+# ---------------------------------------------------------------------------
+
+
+def test_init_public_demo_account_fails_closed_for_cross_org_or_spoofed_demo_role(
+    monkeypatch, db_session
+):
+    demo_email = "demo-viewer@rootguard.example"
+    _configure_prod_demo_settings(
+        monkeypatch,
+        environment="production",
+        enabled=True,
+        demo_email=demo_email,
+        demo_password=STRONG_DEMO_PW,
+    )
+
+    # Case 1: existing demo user assigned a "demo_viewer" role owned by another org
+    demo_org = Organization(
+        name="RootGuard Public Demo",
+        slug="rootguard-public-demo",
+        is_demo=True,
+    )
+    other_org = Organization(
+        name="Foreign Role Org",
+        slug=f"foreign-role-org-{uuid.uuid4().hex[:6]}",
+        is_demo=False,
+    )
+    db_session.add_all([demo_org, other_org])
+    db_session.flush()
+
+    foreign_demo_role = Role(
+        name="Demo Viewer",
+        code="demo_viewer",
+        organization_id=other_org.id,
+        is_system_role=False,
+    )
+    original_pw_hash = get_password_hash("KeepExistingPassword!123")
+    demo_user = User(
+        email=demo_email,
+        hashed_password=original_pw_hash,
+        full_name="Existing Demo User",
+        is_active=True,
+        is_superuser=False,
+    )
+    db_session.add_all([foreign_demo_role, demo_user])
+    db_session.flush()
+    db_session.add(
+        OrganizationMember(
+            organization_id=demo_org.id,
+            user_id=demo_user.id,
+            role_id=foreign_demo_role.id,
+        )
+    )
+    db_session.commit()
+
+    assert has_demo_viewer_restriction(demo_user, db_session) is True
+    with pytest.raises(RuntimeError):
+        init_db_mod.init_public_demo_account(db_session)
+
+    db_session.refresh(demo_user)
+    assert demo_user.hashed_password == original_pw_hash
+
+    # Case 2: separate role in demo_org matching code case-insensitively with extra write perm
+    db_session.query(OrganizationMember).delete()
+    db_session.query(Role).delete()
+    db_session.flush()
+
+    write_perm = Permission(code="org:write", name="Organization Write")
+    spoofed_role = Role(
+        name="Spoofed Demo Viewer",
+        code="DEMO_VIEWER",
+        organization_id=demo_org.id,
+        is_system_role=False,
+    )
+    spoofed_role.permissions = [write_perm]
+    db_session.add_all([write_perm, spoofed_role])
+    db_session.flush()
+    db_session.add(
+        OrganizationMember(
+            organization_id=demo_org.id,
+            user_id=demo_user.id,
+            role_id=spoofed_role.id,
+        )
+    )
+    db_session.commit()
+
+    assert has_demo_viewer_restriction(demo_user, db_session) is True
+    with pytest.raises(RuntimeError):
+        init_db_mod.init_public_demo_account(db_session)
+    db_session.refresh(demo_user)
+    assert demo_user.hashed_password == original_pw_hash
+
+
+def test_init_public_demo_strips_unexpected_role_permissions_and_preserves_password(
+    monkeypatch, db_session
+):
+    demo_email = "viewer@rootguard.example"
+    _configure_prod_demo_settings(
+        monkeypatch,
+        environment="production",
+        enabled=True,
+        demo_email=demo_email,
+        demo_password=STRONG_DEMO_PW,
+    )
+    init_db_mod.init_public_demo_account(db_session)
+
+    demo_org = (
+        db_session.query(Organization)
+        .filter(Organization.slug == "rootguard-public-demo")
+        .one()
+    )
+    demo_user = db_session.query(User).filter(User.email == demo_email).one()
+    membership = (
+        db_session.query(OrganizationMember)
+        .filter(
+            OrganizationMember.organization_id == demo_org.id,
+            OrganizationMember.user_id == demo_user.id,
+        )
+        .one()
+    )
+    demo_role = db_session.query(Role).filter(Role.id == membership.role_id).one()
+    original_pw_hash = demo_user.hashed_password
+
+    # Attach an unexpected write permission directly to the demo role.
+    org_write = Permission(code="org:write", name="Organization Write")
+    inc_write = Permission(code="incident:write", name="Incident Write")
+    db_session.add_all([org_write, inc_write])
+    db_session.flush()
+    demo_role.permissions.extend([org_write, inc_write])
+    db_session.commit()
+
+    # Re-run initializer with a different configured password to verify idempotency & preservation.
+    monkeypatch.setattr(
+        init_db_mod.settings,
+        "DEMO_USER_PASSWORD",
+        "DifferentStrongDemoPw!2026#Rotate",
+    )
+    init_db_mod.init_public_demo_account(db_session)
+
+    db_session.refresh(demo_user)
+    db_session.refresh(demo_role)
+    assert demo_user.hashed_password == original_pw_hash
+    assert demo_role.organization_id == demo_org.id
+    assert {perm.code for perm in demo_role.permissions} == {
+        "org:read",
+        "project:read",
+        "service:read",
+    }
+    assert has_demo_viewer_restriction(demo_user, db_session) is True
+
+    _assert_403(
+        lambda: projects_api.create_project(
+            project_in=ProjectCreate(organization_id=demo_org.id, name="Blocked"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+
+
+def test_demo_viewer_exact_permissions_and_representative_domain_writes_denied(
+    monkeypatch, db_session
+):
+    ctx = _setup_demo_and_foreign_context(monkeypatch, db_session)
+    demo_user = ctx["user"]
+    demo_org = ctx["org"]
+
+    membership = (
+        db_session.query(OrganizationMember)
+        .filter(
+            OrganizationMember.organization_id == demo_org.id,
+            OrganizationMember.user_id == demo_user.id,
+        )
+        .one()
+    )
+    demo_role = db_session.query(Role).filter(Role.id == membership.role_id).one()
+
+    assert demo_role.organization_id == demo_org.id
+    assert demo_role.code == "demo_viewer"
+    assert {perm.code for perm in demo_role.permissions} == {
+        "org:read",
+        "project:read",
+        "service:read",
+    }
+    assert has_demo_viewer_restriction(demo_user, db_session) is True
+
+    _assert_403(
+        lambda: organizations_api.create_organization(
+            org_in=OrganizationCreate(name="Blocked Org"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: projects_api.create_project(
+            project_in=ProjectCreate(organization_id=demo_org.id, name="Blocked Proj"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: incidents_api.verify_incident_generator(
+            req=IncidentGeneratorVerifyRequest(service_id=ctx["service"].id),
+            organization_id=None,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: telemetry_api.verify_business_flow_mapper(
+            req=BusinessFlowMappingRequest(service_id=ctx["service"].id),
+            organization_id=None,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: _run_async(
+            governance_api.submit_governance_decision(
+                request_id=ctx["gov_pending"].id,
+                req=GovernanceDecisionRequest(
+                    decision="APPROVE", reviewer="demo", justification="attempt"
+                ),
+                current_user=demo_user,
+                db=db_session,
+            )
+        )
+    )
+    _assert_403(
+        lambda: _run_async(
+            remediation_api.retry_remediation_execution(
+                execution_id=ctx["exec_failed"].id,
+                req=RemediationRetryRequest(reason="attempt retry"),
+                current_user=demo_user,
+                db=db_session,
+            )
+        )
+    )
+    _assert_403(
+        lambda: slo_api.create_slo(
+            req=SLODefinitionCreate(slo_name="Evil SLO", slo_type="AVAILABILITY"),
+            organization_id=None,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: post_mortem_api.submit_guardrail_decision(
+            guardrail_id=ctx["guardrail"].id,
+            req=GuardrailDecisionRequest(decision="APPROVE"),
+            organization_id=None,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+
+
+def test_require_permission_and_governance_enforce_org_role_scope_and_preserve_owners(
+    db_session,
+):
+    org_a = Organization(name="Org A", slug=f"org-a-{uuid.uuid4().hex[:6]}", is_demo=False)
+    org_b = Organization(name="Org B", slug=f"org-b-{uuid.uuid4().hex[:6]}", is_demo=False)
+    db_session.add_all([org_a, org_b])
+    db_session.flush()
+
+    perm_org_w = Permission(code="org:write", name="Org Write")
+    perm_rem_e = Permission(code="remediation:execute", name="Remediation Execute")
+    db_session.add_all([perm_org_w, perm_rem_e])
+    db_session.flush()
+
+    scoped_owner_a = Role(
+        name="Owner A",
+        code="owner",
+        organization_id=org_a.id,
+        is_system_role=False,
+    )
+    scoped_owner_a.permissions = [perm_org_w, perm_rem_e]
+
+    sys_owner = Role(
+        name="System Owner",
+        code="owner",
+        organization_id=None,
+        is_system_role=True,
+    )
+    sys_owner.permissions = [perm_org_w, perm_rem_e]
+
+    foreign_owner_b = Role(
+        name="Owner B",
+        code="owner",
+        organization_id=org_b.id,
+        is_system_role=False,
+    )
+    foreign_owner_b.permissions = [perm_org_w, perm_rem_e]
+
+    valid_owner = User(
+        email=f"owner-a-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("OwnerPass!123"),
+        full_name="Org A Owner",
+        is_active=True,
+    )
+    sys_owner_user = User(
+        email=f"sys-owner-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("OwnerPass!123"),
+        full_name="System Owner",
+        is_active=True,
+    )
+    cross_org_user = User(
+        email=f"cross-role-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("OwnerPass!123"),
+        full_name="Cross Org Role User",
+        is_active=True,
+    )
+    db_session.add_all(
+        [scoped_owner_a, sys_owner, foreign_owner_b, valid_owner, sys_owner_user, cross_org_user]
+    )
+    db_session.flush()
+
+    db_session.add_all(
+        [
+            OrganizationMember(
+                organization_id=org_a.id,
+                user_id=valid_owner.id,
+                role_id=scoped_owner_a.id,
+            ),
+            OrganizationMember(
+                organization_id=org_a.id,
+                user_id=sys_owner_user.id,
+                role_id=sys_owner.id,
+            ),
+            OrganizationMember(
+                organization_id=org_a.id,
+                user_id=cross_org_user.id,
+                role_id=foreign_owner_b.id,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    # Valid org-scoped owner and system-role owner retain access.
+    assert (
+        RequirePermission("org:write")(
+            organization_id=org_a.id, current_user=valid_owner, db=db_session
+        )
+        is True
+    )
+    assert (
+        RequirePermission("org:write")(
+            organization_id=org_a.id, current_user=sys_owner_user, db=db_session
+        )
+        is True
+    )
+    governance_api.verify_governance_decision_authorization(
+        current_user=valid_owner,
+        organization_id=org_a.id,
+        sign_off_level="SRE_MANAGER",
+        db=db_session,
+    )
+    governance_api.verify_governance_decision_authorization(
+        current_user=sys_owner_user,
+        organization_id=org_a.id,
+        sign_off_level="SRE_MANAGER",
+        db=db_session,
+    )
+
+    # Membership in org_a pointing to a Role owned by org_b is rejected.
+    _assert_403(
+        lambda: RequirePermission("org:write")(
+            organization_id=org_a.id, current_user=cross_org_user, db=db_session
+        )
+    )
+    _assert_403(
+        lambda: governance_api.verify_governance_decision_authorization(
+            current_user=cross_org_user,
+            organization_id=org_a.id,
+            sign_off_level="SRE_MANAGER",
+            db=db_session,
+        )
+    )
+
+
+def test_user_with_demo_viewer_and_ordinary_org_membership_remains_read_only(
+    monkeypatch, db_session
+):
+    ctx = _setup_demo_and_foreign_context(monkeypatch, db_session)
+    demo_user = ctx["user"]
+    ordinary = ctx["foreign"]
+    ordinary_org = ordinary["org"]
+
+    ordinary_owner_role = Role(
+        name="Ordinary Org Owner",
+        code="owner",
+        organization_id=ordinary_org.id,
+        is_system_role=False,
+    )
+    db_session.add(ordinary_owner_role)
+    db_session.flush()
+    db_session.add(
+        OrganizationMember(
+            organization_id=ordinary_org.id,
+            user_id=demo_user.id,
+            role_id=ordinary_owner_role.id,
+        )
+    )
+    db_session.commit()
+    db_session.refresh(demo_user)
+
+    assert has_demo_viewer_restriction(demo_user, db_session) is True
+    assert (
+        RequirePermission("org:read")(
+            organization_id=ordinary_org.id, current_user=demo_user, db=db_session
+        )
+        is True
+    )
+
+    evals_before = db_session.query(ErrorBudgetEvaluationRecord).count()
+    snapshots_before = db_session.query(ReliabilityScoreSnapshotRecord).count()
+    _ = slo_api.get_slo_evaluations(
+        slo_id=ordinary["slo"].id,
+        organization_id=ordinary_org.id,
+        current_user=demo_user,
+        db=db_session,
+    )
+    _ = intelligence_api.get_intelligence_overview(
+        current_user=demo_user,
+        db=db_session,
+    )
+    assert db_session.query(ErrorBudgetEvaluationRecord).count() == evals_before
+    assert db_session.query(ReliabilityScoreSnapshotRecord).count() == snapshots_before
+
+    _assert_403(
+        lambda: RequirePermission("org:write")(
+            organization_id=ordinary_org.id, current_user=demo_user, db=db_session
+        )
+    )
+    _assert_403(
+        lambda: organizations_api.create_organization(
+            org_in=OrganizationCreate(name="Bypass Org"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: api_keys_api.list_api_keys(
+            org_id=ordinary_org.id,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: projects_api.create_project(
+            project_in=ProjectCreate(organization_id=ordinary_org.id, name="Bypass Proj"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: slo_api.create_slo(
+            req=SLODefinitionCreate(slo_name="Bypass SLO", slo_type="AVAILABILITY"),
+            organization_id=ordinary_org.id,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: incidents_api.verify_incident_generator(
+            req=IncidentGeneratorVerifyRequest(service_id=ordinary["service"].id),
+            organization_id=ordinary_org.id,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: post_mortem_api.submit_guardrail_decision(
+            guardrail_id=ordinary["guardrail"].id,
+            req=GuardrailDecisionRequest(decision="APPROVE"),
+            organization_id=ordinary_org.id,
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+    _assert_403(
+        lambda: _run_async(
+            governance_api.submit_governance_decision(
+                request_id=ordinary["governance"].id,
+                req=GovernanceDecisionRequest(
+                    decision="APPROVE", reviewer="bypass", justification="bypass attempt"
+                ),
+                current_user=demo_user,
+                db=db_session,
+            )
+        )
+    )
+    db_session.refresh(ordinary["governance"])
+    assert ordinary["governance"].status == "PENDING"
+    _assert_403(
+        lambda: _run_async(
+            remediation_api.retry_remediation_execution(
+                execution_id=ordinary["execution"].id,
+                req=RemediationRetryRequest(reason="bypass"),
+                current_user=demo_user,
+                db=db_session,
+            )
+        )
+    )
+
+    with pytest.raises(RuntimeError):
+        init_db_mod.init_public_demo_account(db_session)
+
+
+def test_ordinary_non_demo_org_owner_can_submit_governance_decision(
+    monkeypatch, db_session
+):
+    _configure_prod_demo_settings(
+        monkeypatch,
+        environment="production",
+        enabled=False,
+        demo_email="unused@rootguard.example",
+        demo_password=STRONG_DEMO_PW,
+    )
+
+    async def _noop_worker(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        governance_api,
+        "process_remediation_execution_closed_loop",
+        _noop_worker,
+    )
+
+    ordinary = _seed_foreign_tenant(db_session)
+    ordinary_org = ordinary["org"]
+    owner_role = Role(
+        name="Owner",
+        code="owner",
+        organization_id=ordinary_org.id,
+        is_system_role=False,
+    )
+    owner_user = User(
+        email=f"ordinary-owner-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("OwnerPass!123"),
+        full_name="Ordinary Owner",
+        is_active=True,
+        is_superuser=False,
+    )
+    db_session.add_all([owner_role, owner_user])
+    db_session.flush()
+    db_session.add(
+        OrganizationMember(
+            organization_id=ordinary_org.id,
+            user_id=owner_user.id,
+            role_id=owner_role.id,
+        )
+    )
+    db_session.commit()
+    db_session.refresh(owner_user)
+
+    resp = _run_async(
+        governance_api.submit_governance_decision(
+            request_id=ordinary["governance"].id,
+            req=GovernanceDecisionRequest(
+                decision="APPROVE",
+                reviewer=owner_user.email,
+                justification="Legitimate owner approval",
+            ),
+            current_user=owner_user,
+            db=db_session,
+        )
+    )
+    assert resp.status == "APPROVED"
+    assert resp.reviewer == owner_user.email
+    db_session.refresh(ordinary["incident"])
+    assert ordinary["incident"].status == "EXECUTING_REMEDIATION"
+
+
+def test_governance_signoff_modes_block_demo_viewer_shortcuts_and_preserve_non_demo_rules(
+    monkeypatch, db_session
+):
+    ctx = _setup_demo_and_foreign_context(monkeypatch, db_session)
+    demo_user = ctx["user"]
+    ordinary = ctx["foreign"]
+    ordinary_org = ordinary["org"]
+
+    secops_role = Role(
+        name="SecOps Lead",
+        code="secops_lead",
+        organization_id=ordinary_org.id,
+        is_system_role=False,
+    )
+    owner_role = Role(
+        name="Owner",
+        code="owner",
+        organization_id=ordinary_org.id,
+        is_system_role=False,
+    )
+    db_session.add_all([secops_role, owner_role])
+    db_session.flush()
+
+    # Give demo_user a secops_lead membership in ordinary_org AND test superuser break-glass flag.
+    db_session.add(
+        OrganizationMember(
+            organization_id=ordinary_org.id,
+            user_id=demo_user.id,
+            role_id=secops_role.id,
+        )
+    )
+    demo_user.is_superuser = True
+    db_session.commit()
+    db_session.refresh(demo_user)
+
+    for mode in (
+        "TEAM_LEAD",
+        "SRE_MANAGER",
+        "DIRECTOR",
+        "EXECUTIVE",
+        "SECOPS_LEAD",
+        "DUAL_PERSON",
+        "NONE",
+        "AUTOMATED",
+    ):
+        _assert_403(
+            lambda m=mode: governance_api.verify_governance_decision_authorization(
+                current_user=demo_user,
+                organization_id=ordinary_org.id,
+                sign_off_level=m,
+                db=db_session,
+            )
+        )
+        ordinary["governance"].sign_off_level = mode
+        db_session.commit()
+        _assert_403(
+            lambda: _run_async(
+                governance_api.submit_governance_decision(
+                    request_id=ordinary["governance"].id,
+                    req=GovernanceDecisionRequest(
+                        decision="APPROVE", reviewer="bypass", justification="shortcut attempt"
+                    ),
+                    current_user=demo_user,
+                    db=db_session,
+                )
+            )
+        )
+
+    # Restore non-demo users to verify legitimate superuser, owner, and secops_lead rules remain intact.
+    non_demo_su = User(
+        email=f"su-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("SuperPass!123"),
+        full_name="Legit Superuser",
+        is_active=True,
+        is_superuser=True,
+    )
+    non_demo_secops = User(
+        email=f"secops-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("SecOpsPass!123"),
+        full_name="Legit SecOps",
+        is_active=True,
+        is_superuser=False,
+    )
+    non_demo_owner = User(
+        email=f"owner-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("OwnerPass!123"),
+        full_name="Legit Owner",
+        is_active=True,
+        is_superuser=False,
+    )
+    db_session.add_all([non_demo_su, non_demo_secops, non_demo_owner])
+    db_session.flush()
+    db_session.add_all(
+        [
+            OrganizationMember(
+                organization_id=ordinary_org.id,
+                user_id=non_demo_secops.id,
+                role_id=secops_role.id,
+            ),
+            OrganizationMember(
+                organization_id=ordinary_org.id,
+                user_id=non_demo_owner.id,
+                role_id=owner_role.id,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    governance_api.verify_governance_decision_authorization(
+        current_user=non_demo_su,
+        organization_id=ordinary_org.id,
+        sign_off_level="SRE_MANAGER",
+        db=db_session,
+    )
+    governance_api.verify_governance_decision_authorization(
+        current_user=non_demo_secops,
+        organization_id=ordinary_org.id,
+        sign_off_level="SECOPS_LEAD",
+        db=db_session,
+    )
+    governance_api.verify_governance_decision_authorization(
+        current_user=non_demo_owner,
+        organization_id=ordinary_org.id,
+        sign_off_level="EXECUTIVE",
+        db=db_session,
+    )
+
+    for blocked_mode in ("SECOPS_LEAD", "DUAL_PERSON", "NONE", "AUTOMATED"):
+        _assert_403(
+            lambda m=blocked_mode: governance_api.verify_governance_decision_authorization(
+                current_user=non_demo_su,
+                organization_id=ordinary_org.id,
+                sign_off_level=m,
+                db=db_session,
+            )
+        )
+        _assert_403(
+            lambda m=blocked_mode: governance_api.verify_governance_decision_authorization(
+                current_user=non_demo_owner,
+                organization_id=ordinary_org.id,
+                sign_off_level=m,
+                db=db_session,
+            )
+        )
+
+
+def test_require_permission_blocks_superuser_with_demo_viewer_membership_and_preserves_non_demo_superuser(
+    monkeypatch, db_session
+):
+    ctx = _setup_demo_and_foreign_context(monkeypatch, db_session)
+    demo_user = ctx["user"]
+    demo_org = ctx["org"]
+    foreign_org = ctx["foreign"]["org"]
+
+    demo_user.is_superuser = True
+    db_session.commit()
+    db_session.refresh(demo_user)
+
+    _assert_403(
+        lambda: RequirePermission("org:write")(
+            organization_id=demo_org.id, current_user=demo_user, db=db_session
+        )
+    )
+    _assert_403(
+        lambda: RequirePermission("org:write")(
+            organization_id=foreign_org.id, current_user=demo_user, db=db_session
+        )
+    )
+    _assert_403(
+        lambda: RequirePermission("remediation:execute")(
+            organization_id=demo_org.id, current_user=demo_user, db=db_session
+        )
+    )
+    _assert_403(
+        lambda: projects_api.create_project(
+            project_in=ProjectCreate(organization_id=demo_org.id, name="Blocked SU Project"),
+            current_user=demo_user,
+            db=db_session,
+        )
+    )
+
+    legit_su = User(
+        email=f"legit-su-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password=get_password_hash("SuperPass!123"),
+        full_name="Legit Non-Demo Superuser",
+        is_active=True,
+        is_superuser=True,
+    )
+    db_session.add(legit_su)
+    db_session.commit()
+    db_session.refresh(legit_su)
+
+    assert (
+        RequirePermission("org:write")(
+            organization_id=foreign_org.id, current_user=legit_su, db=db_session
+        )
+        is True
+    )
+    assert (
+        RequirePermission("remediation:execute")(
+            organization_id=foreign_org.id, current_user=legit_su, db=db_session
+        )
+        is True
+    )

@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session, joinedload
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import enforce_not_demo_viewer, get_current_user, get_db
 from app.models.governance import GovernanceApprovalRequest, GovernanceAuditLog
 from app.models.identity import OrganizationMember, Role, User
 from app.schemas.governance import (
@@ -81,6 +81,12 @@ def verify_governance_decision_authorization(
             ),
         )
 
+    enforce_not_demo_viewer(
+        current_user,
+        db,
+        detail="Not authorized: Demo viewer accounts are strictly read-only.",
+    )
+
     # Superuser handling: platform superusers can bypass standard sign-offs (break-glass),
     # but are strictly subject to independent SecOps authorization (SECOPS_LEAD requires active SecOps role in org).
     if current_user.is_superuser and norm_sign_off != "SECOPS_LEAD":
@@ -101,6 +107,12 @@ def verify_governance_decision_authorization(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not authorized: User has no active role in the organization associated with this governance request.",
+        )
+
+    if member.role.organization_id is not None and member.role.organization_id != organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized: Role is not valid for the organization associated with this governance request.",
         )
 
     role_code = (member.role.code or "").strip().lower()

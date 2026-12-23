@@ -5,6 +5,7 @@ from typing import Generator, List, Optional
 from uuid import UUID
 from fastapi import Depends, HTTPException, status
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer, OAuth2PasswordBearer
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_token, hash_api_key, verify_api_key_hash
@@ -74,6 +75,15 @@ class RequirePermission:
         current_user: User = Depends(get_current_user),
         db: Session = Depends(get_db),
     ) -> bool:
+        if (
+            self.required_permission not in PUBLIC_DEMO_ALLOWED_READ_PERMISSIONS
+            and has_demo_viewer_restriction(current_user, db)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demo viewer accounts are strictly read-only.",
+            )
+
         if current_user.is_superuser:
             return True
 
@@ -90,6 +100,18 @@ class RequirePermission:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not authorized for this organization.",
+            )
+
+        if member.organization_id != target_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized for this organization.",
+            )
+
+        if member.role.organization_id is not None and member.role.organization_id != target_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Role is not valid for this organization.",
             )
 
         # Admin and owner roles implicitly granted all permissions within organization
@@ -223,10 +245,11 @@ def resolve_optional_organization_id(
 
 
 DEMO_VIEWER_ROLE_CODE = "demo_viewer"
+PUBLIC_DEMO_ALLOWED_READ_PERMISSIONS = frozenset({"org:read", "project:read", "service:read"})
 
 
 def has_demo_viewer_restriction(current_user: User, db: Session) -> bool:
-    """Return True if the authenticated user holds a read-only demo_viewer role membership."""
+    """Return True if the authenticated user holds any membership with role code demo_viewer."""
     from app.models.identity import OrganizationMember, Role
 
     demo_membership = (
@@ -234,7 +257,7 @@ def has_demo_viewer_restriction(current_user: User, db: Session) -> bool:
         .join(Role, OrganizationMember.role_id == Role.id)
         .filter(
             OrganizationMember.user_id == current_user.id,
-            Role.code == DEMO_VIEWER_ROLE_CODE,
+            func.lower(func.trim(Role.code)) == DEMO_VIEWER_ROLE_CODE,
         )
         .first()
     )

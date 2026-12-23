@@ -96,6 +96,7 @@ jobs:
             tests/test_remediation_execution.py \
             tests/test_audit_hmac_chain.py \
             tests/test_slo_and_error_budget.py \
+            tests/test_stage03_render_compat.py \
             -v --junitxml=test-results/junit.xml
 
       - name: Upload JUnit XML test report
