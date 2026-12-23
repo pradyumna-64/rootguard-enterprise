@@ -340,11 +340,13 @@ def init_public_demo_account(db: Session) -> None:
             db.flush()
         read_perms.append(perm)
     demo_role.permissions = read_perms
+    db.flush()
 
     # 3. Resolve or provision demo user without overwriting passwords or hijacking ordinary accounts
     existing_user = db.query(User).filter(User.email == demo_email).first()
     if existing_user is not None:
         if existing_user.is_superuser:
+            db.rollback()
             raise RuntimeError(
                 "Configured DEMO_USER_EMAIL conflicts with an existing superuser account."
             )
@@ -354,13 +356,25 @@ def init_public_demo_account(db: Session) -> None:
             .all()
         )
         if len(memberships) != 1 or memberships[0].organization_id != demo_org.id:
+            db.rollback()
             raise RuntimeError(
                 "Configured DEMO_USER_EMAIL conflicts with an existing ordinary user account."
             )
         assigned_role = db.query(Role).filter(Role.id == memberships[0].role_id).first()
-        if not assigned_role or (assigned_role.code or "").strip().lower() != PUBLIC_DEMO_ROLE_CODE:
+        if (
+            not assigned_role
+            or assigned_role.organization_id != demo_org.id
+            or assigned_role.id != demo_role.id
+        ):
+            db.rollback()
             raise RuntimeError(
-                "Configured DEMO_USER_EMAIL conflicts with an existing elevated role assignment."
+                "Configured DEMO_USER_EMAIL conflicts with an existing elevated or mis-scoped role assignment."
+            )
+        expected_codes = {code for code, _ in PUBLIC_DEMO_READ_PERMISSIONS}
+        if {perm.code for perm in assigned_role.permissions} != expected_codes:
+            db.rollback()
+            raise RuntimeError(
+                "Configured DEMO_USER_EMAIL role retains unexpected permissions."
             )
     else:
         demo_user = User(
