@@ -21,6 +21,7 @@ class RemediationExecutionResponse(BaseModel):
     health_verification_status: Optional[str] = None
     health_score_post: Optional[float] = None
     verification_started_at: Optional[str] = None
+    verification_deadline_at: Optional[datetime] = None
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
     last_heartbeat: Optional[str] = None
