@@ -1,7 +1,9 @@
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from typing import Optional
 from alembic.config import Config
 from alembic import command
 from alembic.runtime.migration import MigrationContext
@@ -51,11 +53,89 @@ def _ensure_database_migrations(engine, alembic_ini_path: str) -> None:
         command.upgrade(alembic_cfg, "head")
 
 
+async def _workerless_remediation_reconciliation_loop(
+    db_factory,
+    *,
+    interval_seconds: float,
+    batch_size: int,
+    shutdown_event: asyncio.Event,
+) -> None:
+    """Bounded periodic expiration reconciliation when async ARQ workers are disabled."""
+    from app.services.remediation_reconciliation import get_remediation_reconciliation_service
+
+    reconciler = get_remediation_reconciliation_service()
+    try:
+        while not shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+            if shutdown_event.is_set():
+                break
+            try:
+                with db_factory() as db:
+                    await reconciler.reconcile_expired_verifications(db, batch_size=batch_size)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Worker-less remediation reconciliation sweep failed (%s)",
+                    type(exc).__name__,
+                )
+    except asyncio.CancelledError:
+        pass
+
+
+def start_workerless_remediation_reconciliation(
+    db_factory,
+    *,
+    interval_seconds: Optional[float] = None,
+    batch_size: Optional[int] = None,
+) -> tuple[asyncio.Event, asyncio.Task]:
+    """Start periodic expired-verification reconciliation on the active event loop."""
+    eff_interval = float(
+        interval_seconds
+        if interval_seconds is not None
+        else getattr(settings, "REMEDIATION_RECONCILIATION_INTERVAL_SECONDS", 15)
+    )
+    eff_batch = int(
+        batch_size
+        if batch_size is not None
+        else getattr(settings, "REMEDIATION_RECONCILIATION_BATCH_SIZE", 25)
+    )
+    shutdown_event = asyncio.Event()
+    task = asyncio.create_task(
+        _workerless_remediation_reconciliation_loop(
+            db_factory,
+            interval_seconds=max(0.01, eff_interval),
+            batch_size=eff_batch,
+            shutdown_event=shutdown_event,
+        )
+    )
+    return shutdown_event, task
+
+
+async def stop_workerless_remediation_reconciliation(
+    shutdown_event: Optional[asyncio.Event],
+    task: Optional[asyncio.Task],
+) -> None:
+    """Signal graceful exit, cancel if stalled, and await worker-less reconciliation cleanup."""
+    if shutdown_event is not None:
+        shutdown_event.set()
+    if task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+        except asyncio.TimeoutError:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_production_security(settings)
 
-    from app.db.session import engine
+    from app.db.session import SessionLocal, engine
 
     backend_dir = os.path.dirname(os.path.dirname(__file__))
     alembic_ini_path = os.path.join(backend_dir, "migrations", "alembic.ini")
@@ -64,7 +144,6 @@ async def lifespan(app: FastAPI):
     # Idempotently seed default demo user only in non-production environments
     if not is_production_like_environment(settings.ENVIRONMENT):
         try:
-            from app.db.session import SessionLocal
             from app.db.init_db import init_demo_user
             with SessionLocal() as db_session:
                 init_demo_user(db_session)
@@ -73,14 +152,21 @@ async def lifespan(app: FastAPI):
 
     # Idempotently provision strictly read-only public demo account only when explicitly enabled
     if bool(getattr(settings, "ENABLE_PUBLIC_DEMO_ACCOUNT", False)):
-        from app.db.session import SessionLocal
         from app.db.init_db import init_public_demo_account
         with SessionLocal() as db_session:
             init_public_demo_account(db_session)
-    yield
 
-    from app.services.task_queue import close_task_queue_service
-    await close_task_queue_service()
+    rec_shutdown_event: Optional[asyncio.Event] = None
+    rec_task: Optional[asyncio.Task] = None
+    if not bool(getattr(settings, "ENABLE_ASYNC_WORKERS", False)):
+        rec_shutdown_event, rec_task = start_workerless_remediation_reconciliation(SessionLocal)
+
+    try:
+        yield
+    finally:
+        await stop_workerless_remediation_reconciliation(rec_shutdown_event, rec_task)
+        from app.services.task_queue import close_task_queue_service
+        await close_task_queue_service()
 
 
 from fastapi.openapi.utils import get_openapi

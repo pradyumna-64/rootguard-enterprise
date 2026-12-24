@@ -1,6 +1,7 @@
 """Remediation Executor Service managing 100% simulated playbook execution (Sprint F5.12)."""
 
 import asyncio
+from dataclasses import replace
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -643,6 +644,7 @@ class RemediationExecutorService:
             db.rollback()
             raise
         db.refresh(rec)
+        finalized_decision = replace(decision, finalized=True)
 
         broker = get_distributed_broker()
         if decision.outcome == VerificationOutcome.VERIFIED_PASS:
@@ -685,7 +687,7 @@ class RemediationExecutorService:
                 payload={"incident_id": rec.incident_id, "status": next_incident_status},
             )
         )
-        return decision
+        return finalized_decision
 
     @staticmethod
     def _build_non_verifying_result(
@@ -719,4 +721,5 @@ class RemediationExecutorService:
             window_start=_to_utc(rec.verification_started_at),
             window_end=_to_utc(rec.verification_deadline_at),
             evaluated_at=evaluated_at,
+            finalized=False,
         )

@@ -29,6 +29,7 @@ from app.services.distributed_event_broker import get_distributed_broker
 from app.services.impact_analyzer import ImpactAnalyzerService
 from app.services.incident_generator import IncidentGeneratorService
 from app.services.remediation_planner import RemediationPlannerService
+from app.services.remediation_reconciliation import get_remediation_reconciliation_service
 from app.services.service_health_engine import ServiceHealthEngineService
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,34 @@ def is_governance_pk_conflict(ie: IntegrityError) -> bool:
 
     err_str = str(ie).lower()
     return "governance_approval_requests_pkey" in err_str or "governance_approval_requests.id" in err_str
+
+
+async def _run_post_telemetry_verification_hook(
+    db: Session,
+    event: Optional[TelemetryEvent],
+    organization_id: UUID,
+) -> None:
+    """Trigger verification for active VERIFYING executions strictly after telemetry job commit."""
+    if event is None:
+        return
+    try:
+        reconciler = get_remediation_reconciliation_service()
+        await reconciler.reconcile_for_telemetry_event(
+            db=db,
+            event=event,
+            organization_id=organization_id,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Post-telemetry remediation verification hook failed for event_id=%s org_id=%s (%s)",
+            getattr(event, "id", None),
+            organization_id,
+            type(exc).__name__,
+        )
+        try:
+            db.rollback()
+        except Exception:
+            pass
 
 
 async def _start_heartbeat_loop(job_id: UUID, db_factory, interval_sec: int = 30):
@@ -496,6 +525,7 @@ async def process_telemetry_closed_loop(
                 job.completed_at = datetime.now(timezone.utc)
                 job.last_heartbeat = datetime.now(timezone.utc)
                 db.commit()
+                await _run_post_telemetry_verification_hook(db, event, org_uuid)
                 return True
 
             job.stage = "RCA_ANALYSIS"
@@ -846,6 +876,7 @@ async def process_telemetry_closed_loop(
         job.completed_at = datetime.now(timezone.utc)
         job.last_heartbeat = datetime.now(timezone.utc)
         db.commit()
+        await _run_post_telemetry_verification_hook(db, event, org_uuid)
         return True
 
     except Exception as e:

@@ -373,6 +373,8 @@ class Settings(BaseSettings):
     # one transient probe or single bucket from resolving an incident.
     REMEDIATION_VERIFICATION_MIN_SAMPLES: int = 3
     REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME: int = 3
+    REMEDIATION_RECONCILIATION_INTERVAL_SECONDS: int = 15
+    REMEDIATION_RECONCILIATION_BATCH_SIZE: int = 25
 
     @field_validator("REMEDIATION_VERIFICATION_WINDOW_SECONDS")
     @classmethod
@@ -398,6 +400,24 @@ class Settings(BaseSettings):
         if v < 1 or v > 1000000:
             raise ValueError(
                 "REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME must be between 1 and 1000000."
+            )
+        return v
+
+    @field_validator("REMEDIATION_RECONCILIATION_INTERVAL_SECONDS")
+    @classmethod
+    def validate_remediation_reconciliation_interval(cls, v: int) -> int:
+        if v < 1 or v > 3600:
+            raise ValueError(
+                "REMEDIATION_RECONCILIATION_INTERVAL_SECONDS must be between 1 and 3600 seconds."
+            )
+        return v
+
+    @field_validator("REMEDIATION_RECONCILIATION_BATCH_SIZE")
+    @classmethod
+    def validate_remediation_reconciliation_batch_size(cls, v: int) -> int:
+        if v < 1 or v > 500:
+            raise ValueError(
+                "REMEDIATION_RECONCILIATION_BATCH_SIZE must be between 1 and 500."
             )
         return v
 

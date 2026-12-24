@@ -100,6 +100,7 @@ jobs:
             tests/test_stage03_render_compat.py \
             tests/test_stage1a2_remediation_schema.py \
             tests/test_stage1a2_verification_evaluator.py \
+            tests/test_stage1a2_reconciliation.py \
             tests/test_remediation_critical_hardening.py \
             -v --junitxml=test-results/junit.xml
 

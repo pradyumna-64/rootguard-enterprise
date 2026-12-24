@@ -46,6 +46,7 @@ class VerificationEvaluationResult:
     evaluated_at: datetime
     total_requests: int = 0
     malformed_count: int = 0
+    finalized: bool = False
 
 
 def _to_utc(dt: Optional[datetime]) -> Optional[datetime]:

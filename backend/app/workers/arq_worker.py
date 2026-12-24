@@ -16,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 
 from app.core.config import settings, validate_production_security
 from app.db.session import SessionLocal, engine
+from app.services.remediation_reconciliation import get_remediation_reconciliation_service
 from app.services.task_queue import get_arq_redis_settings, mask_redis_url
 from app.services.telemetry_job_reaper import get_job_watchdog
 from app.workers.remediation_worker import process_remediation_execution_closed_loop
@@ -62,8 +63,9 @@ async def _watchdog_reaper_loop(
     interval_seconds: int,
     shutdown_event: asyncio.Event,
 ) -> None:
-    """Periodically reap stalled PROCESSING telemetry jobs whose heartbeats expired."""
+    """Periodically reap stalled PROCESSING telemetry jobs and expired VERIFYING remediations."""
     watchdog = get_job_watchdog()
+    reconciler = get_remediation_reconciliation_service()
     try:
         while not shutdown_event.is_set():
             try:
@@ -71,6 +73,13 @@ async def _watchdog_reaper_loop(
                     watchdog.reap_stuck_processing_jobs(db)
             except Exception as exc:
                 logger.warning("Telemetry watchdog sweep failed: %s", type(exc).__name__)
+            try:
+                with db_factory() as db:
+                    await reconciler.reconcile_expired_verifications(db)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Remediation expiration reconciliation sweep failed: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=interval_seconds)
             except asyncio.TimeoutError:
