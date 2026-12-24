@@ -2,18 +2,28 @@
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.models.governance import GovernanceApprovalRequest, GovernanceAuditLog
 from app.models.incident import IncidentRecord
-from app.models.remediation import RemediationExecutionRecord
+from app.models.remediation import (
+    HealthVerificationStatus,
+    RemediationExecutionRecord,
+    RemediationExecutionStatus,
+    is_valid_remediation_transition,
+)
 from app.schemas.events import RootGuardEventEnvelope, RootGuardEventType
 from app.services.audit_chain import AuditChainService
 from app.services.distributed_event_broker import get_distributed_broker
-from app.services.post_remediation_verifier import PostRemediationVerifierService
+from app.services.post_remediation_verifier import (
+    PostRemediationVerifierService,
+    VerificationEvaluationResult,
+    VerificationOutcome,
+    _to_utc,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +108,6 @@ class RemediationExecutorService:
         db: Session,
         execution_id: str,
         organization_id: UUID,
-        force_health_score: Optional[float] = None,
     ) -> bool:
         """Execute simulated remediation steps with stage checkpointing.
 
@@ -122,8 +131,16 @@ class RemediationExecutorService:
 
         # Idempotency check: if execution already completed successfully, do not rerun
         if rec.status == "SUCCESS":
-            logger.info(f"RemediationExecutionRecord '{execution_id}' is already finalized SUCCESS. Skipping execution.")
+            logger.info(f"RemediationExecutionRecord '{execution_id_str if False else execution_id}' is already finalized SUCCESS. Skipping execution.")
             return True
+
+        if rec.status == RemediationExecutionStatus.VERIFYING.value:
+            decision = await self.evaluate_and_finalize_verification(
+                db=db,
+                execution_id=execution_id,
+                organization_id=organization_id,
+            )
+            return decision.outcome == VerificationOutcome.VERIFIED_PASS
 
         # Concurrency check: do not execute if in terminal failed status
         if rec.status in ["FAILED", "FAILED_ROLLBACK"]:
@@ -406,16 +423,29 @@ class RemediationExecutorService:
             )
 
         # 4. Stage 3: Transition EXECUTING -> VERIFYING (Post-Remediation Health Verification)
-        rec.status = "VERIFYING"
-        rec.health_verification_status = "PENDING"
-        rec.verification_started_at = datetime.now(timezone.utc)
-        rec.last_heartbeat = datetime.now(timezone.utc)
+        if not is_valid_remediation_transition(rec.status, RemediationExecutionStatus.VERIFYING.value):
+            logger.error(
+                f"Invalid state transition for execution '{execution_id}': {rec.status} -> VERIFYING"
+            )
+            return False
+
+        ver_started = datetime.now(timezone.utc)
+        ver_deadline = ver_started + timedelta(seconds=self.verifier.verification_window_seconds)
+        rec.status = RemediationExecutionStatus.VERIFYING.value
+        rec.health_verification_status = HealthVerificationStatus.PENDING.value
+        rec.verification_started_at = ver_started
+        rec.verification_deadline_at = ver_deadline
+        rec.last_heartbeat = ver_started
 
         if inc:
             inc.status = "VERIFYING"
             # Preserve original incident measurements and historical evidence
 
-        log_verifying = f"[{datetime.now(timezone.utc).isoformat()}] [HEALTH VERIFICATION STARTED] Observing service health over 120s verification window."
+        log_verifying = (
+            f"[{ver_started.isoformat()}] [HEALTH VERIFICATION STARTED] "
+            f"Observing service health over {self.verifier.verification_window_seconds}s verification window "
+            f"(deadline: {ver_deadline.isoformat()})."
+        )
         logs_list.append(log_verifying)
         rec.execution_logs = "\n".join(logs_list)
         db.commit()
@@ -430,39 +460,192 @@ class RemediationExecutorService:
             )
         )
 
-        # Execute Post-Remediation Health Verification
-        is_recovered, post_score, summary = self.verifier.verify_health(
+        decision = await self.evaluate_and_finalize_verification(
+            db=db,
+            execution_id=execution_id,
+            organization_id=organization_id,
+            evaluated_at=ver_started,
+        )
+        return decision.outcome == VerificationOutcome.VERIFIED_PASS
+
+    async def evaluate_and_finalize_verification(
+        self,
+        db: Session,
+        execution_id: str,
+        organization_id: UUID,
+        evaluated_at: Optional[datetime] = None,
+    ) -> VerificationEvaluationResult:
+        """Atomically evaluate active VERIFYING execution and finalize terminal state once.
+
+        Locks the execution row with `SELECT ... FOR UPDATE`, re-verifies `status == VERIFYING`,
+        guards the state transition with an atomic SQL `UPDATE ... WHERE status = 'VERIFYING'`
+        before recording the HMAC audit log in the same database commit, and emits SSE events
+        strictly after commit succeeds.
+        """
+        now = _to_utc(evaluated_at) or datetime.now(timezone.utc)
+        rec = (
+            db.query(RemediationExecutionRecord)
+            .filter(
+                RemediationExecutionRecord.id == execution_id,
+                RemediationExecutionRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not rec:
+            return VerificationEvaluationResult(
+                outcome=VerificationOutcome.UNVERIFIED_TIMEOUT,
+                health_score=None,
+                sample_count=0,
+                healthy_count=0,
+                degraded_count=0,
+                error_rate=None,
+                avg_latency_ms=None,
+                summary=f"RemediationExecutionRecord '{execution_id}' not found.",
+                window_start=None,
+                window_end=None,
+                evaluated_at=now,
+            )
+
+        db.refresh(rec)
+        if rec.status != RemediationExecutionStatus.VERIFYING.value:
+            return self._build_non_verifying_result(rec, execution_id, now)
+
+        window_start = _to_utc(rec.verification_started_at or rec.started_at or rec.created_at)
+        window_end = _to_utc(rec.verification_deadline_at)
+        if window_end is None and window_start is not None:
+            window_end = window_start + timedelta(seconds=self.verifier.verification_window_seconds)
+
+        decision = self.verifier.evaluate_verification_window(
             db=db,
             incident_id=rec.incident_id,
             organization_id=organization_id,
-            force_health_score=force_health_score,
-            execution_started_at=rec.started_at or rec.verification_started_at,
+            window_start=window_start,
+            window_end=window_end,
+            evaluated_at=now,
         )
 
-        rec.health_score_post = post_score
-        rec.completed_at = datetime.now(timezone.utc)
-        rec.last_heartbeat = datetime.now(timezone.utc)
+        if decision.outcome == VerificationOutcome.UNVERIFIED_PENDING:
+            return decision
 
-        if is_recovered:
-            # SUCCESS PATH
-            rec.status = "SUCCESS"
-            rec.health_verification_status = "PASSED"
-            if inc:
-                inc.status = "RESOLVED"
+        inc = (
+            db.query(IncidentRecord)
+            .filter(
+                IncidentRecord.id == rec.incident_id,
+                IncidentRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+            .first()
+        )
 
-            log_success = f"[{datetime.now(timezone.utc).isoformat()}] [HEALTH VERIFICATION PASSED] {summary} Incident '{rec.incident_id}' marked RESOLVED."
-            logs_list.append(log_success)
-            rec.execution_logs = "\n".join(logs_list)
+        logs_list = (rec.execution_logs or "").splitlines()
+        if decision.outcome == VerificationOutcome.VERIFIED_PASS:
+            next_status = RemediationExecutionStatus.SUCCESS.value
+            next_health_status = HealthVerificationStatus.PASSED.value
+            next_incident_status = "RESOLVED"
+            next_error = None
+            log_line = (
+                f"[{now.isoformat()}] [HEALTH VERIFICATION PASSED] {decision.summary} "
+                f"Incident '{rec.incident_id}' marked RESOLVED."
+            )
+            audit_event_type = "REMEDIATION_HEALTH_VERIFICATION_PASSED"
+            audit_desc = (
+                f"Post-remediation health recovery verified (score {decision.health_score:.1f}>={self.verifier.min_health_score:.1f}). "
+                f"Incident {rec.incident_id} marked RESOLVED."
+            )
+        elif decision.outcome == VerificationOutcome.VERIFIED_FAIL:
+            next_status = RemediationExecutionStatus.FAILED_ROLLBACK.value
+            next_health_status = HealthVerificationStatus.FAILED.value
+            next_incident_status = "ESCALATED_MANUAL_INTERVENTION"
+            next_error = decision.summary
+            log_line = (
+                f"[{now.isoformat()}] [HEALTH VERIFICATION FAILED] {decision.summary} "
+                f"[SIMULATED ROLLBACK EXECUTED] Reverted simulated changes. "
+                f"Incident '{rec.incident_id}' escalated to ESCALATED_MANUAL_INTERVENTION."
+            )
+            audit_event_type = "REMEDIATION_HEALTH_VERIFICATION_FAILED"
+            audit_desc = (
+                f"Post-remediation health verification failed (score {decision.health_score:.1f}<{self.verifier.min_health_score:.1f}). "
+                f"Executed simulated rollback and escalated incident {rec.incident_id} to ESCALATED_MANUAL_INTERVENTION."
+            )
+        else:
+            # UNVERIFIED_TIMEOUT: deadline expired without sufficient fresh evidence; no rollback executed.
+            next_status = RemediationExecutionStatus.FAILED.value
+            next_health_status = HealthVerificationStatus.UNVERIFIED.value
+            next_incident_status = "ESCALATED_MANUAL_INTERVENTION"
+            next_error = decision.summary
+            log_line = (
+                f"[{now.isoformat()}] [HEALTH VERIFICATION TIMED OUT] {decision.summary} "
+                f"No rollback executed. Incident '{rec.incident_id}' escalated to ESCALATED_MANUAL_INTERVENTION."
+            )
+            audit_event_type = "REMEDIATION_HEALTH_VERIFICATION_TIMED_OUT"
+            audit_desc = (
+                f"Post-remediation health verification deadline expired without sufficient fresh evidence (UNVERIFIED). "
+                f"No rollback executed. Incident {rec.incident_id} escalated to ESCALATED_MANUAL_INTERVENTION."
+            )
 
+        if not is_valid_remediation_transition(rec.status, next_status):
+            raise ValueError(
+                f"Illegal remediation state transition '{rec.status}' -> '{next_status}' for '{execution_id}'."
+            )
+
+        logs_list.append(log_line)
+        updated_logs = "\n".join(logs_list)
+
+        updated_rows = (
+            db.query(RemediationExecutionRecord)
+            .filter(
+                RemediationExecutionRecord.id == execution_id,
+                RemediationExecutionRecord.organization_id == organization_id,
+                RemediationExecutionRecord.status == RemediationExecutionStatus.VERIFYING.value,
+            )
+            .update(
+                {
+                    "status": next_status,
+                    "health_verification_status": next_health_status,
+                    "health_score_post": decision.health_score,
+                    "completed_at": now,
+                    "last_heartbeat": now,
+                    "last_error": next_error,
+                    "execution_logs": updated_logs,
+                    "updated_at": now,
+                },
+                synchronize_session=False,
+            )
+        )
+        if updated_rows != 1:
+            db.rollback()
+            winner = (
+                db.query(RemediationExecutionRecord)
+                .filter(
+                    RemediationExecutionRecord.id == execution_id,
+                    RemediationExecutionRecord.organization_id == organization_id,
+                )
+                .first()
+            )
+            if winner and winner.status != RemediationExecutionStatus.VERIFYING.value:
+                return self._build_non_verifying_result(winner, execution_id, now)
+            return decision
+
+        if inc:
+            inc.status = next_incident_status
+
+        try:
             AuditChainService.create_audit_entry(
                 db=db,
                 organization_id=organization_id,
-                event_type="REMEDIATION_HEALTH_VERIFICATION_PASSED",
-                description=f"Post-remediation health recovery verified (score {post_score:.1f}>=80.0). Incident {rec.incident_id} marked RESOLVED.",
+                event_type=audit_event_type,
+                description=audit_desc,
                 actor="RootGuard Health Verifier Engine",
                 incident_id=rec.incident_id,
             )
+        except Exception:
+            db.rollback()
+            raise
+        db.refresh(rec)
 
+        broker = get_distributed_broker()
+        if decision.outcome == VerificationOutcome.VERIFIED_PASS:
             await broker.publish_event(
                 RootGuardEventEnvelope(
                     eventType=RootGuardEventType.REMEDIATION_HEALTH_VERIFICATION_PASSED,
@@ -472,46 +655,12 @@ class RemediationExecutorService:
                     payload={
                         "execution_id": execution_id,
                         "incident_id": rec.incident_id,
-                        "status": "SUCCESS",
-                        "health_score_post": post_score,
+                        "status": next_status,
+                        "health_score_post": decision.health_score,
                     },
                 )
             )
-            await broker.publish_event(
-                RootGuardEventEnvelope(
-                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
-                    entityType="INCIDENT",
-                    entityId=rec.incident_id,
-                    organizationId=str(organization_id),
-                    payload={"incident_id": rec.incident_id, "status": "RESOLVED"},
-                )
-            )
-            return True
         else:
-            # FAILURE & SIMULATED ROLLBACK PATH
-            rec.status = "FAILED_ROLLBACK"
-            rec.health_verification_status = "UNVERIFIED" if "UNVERIFIED" in summary else "FAILED"
-            rec.last_error = summary
-
-            if inc:
-                inc.status = "ESCALATED_MANUAL_INTERVENTION"
-
-            log_fail = (
-                f"[{datetime.now(timezone.utc).isoformat()}] [HEALTH VERIFICATION FAILED] {summary} "
-                f"[SIMULATED ROLLBACK EXECUTED] Reverted simulated changes. Incident '{rec.incident_id}' escalated to ESCALATED_MANUAL_INTERVENTION."
-            )
-            logs_list.append(log_fail)
-            rec.execution_logs = "\n".join(logs_list)
-
-            AuditChainService.create_audit_entry(
-                db=db,
-                organization_id=organization_id,
-                event_type="REMEDIATION_HEALTH_VERIFICATION_FAILED",
-                description=f"Post-remediation health verification failed (score {post_score:.1f}<80.0). Executed simulated rollback and escalated incident {rec.incident_id} to ESCALATED_MANUAL_INTERVENTION.",
-                actor="RootGuard Health Verifier Engine",
-                incident_id=rec.incident_id,
-            )
-
             await broker.publish_event(
                 RootGuardEventEnvelope(
                     eventType=RootGuardEventType.REMEDIATION_HEALTH_VERIFICATION_FAILED,
@@ -521,18 +670,53 @@ class RemediationExecutorService:
                     payload={
                         "execution_id": execution_id,
                         "incident_id": rec.incident_id,
-                        "status": "FAILED_ROLLBACK",
-                        "health_score_post": post_score,
+                        "status": next_status,
+                        "health_verification_status": next_health_status,
+                        "health_score_post": decision.health_score,
                     },
                 )
             )
-            await broker.publish_event(
-                RootGuardEventEnvelope(
-                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
-                    entityType="INCIDENT",
-                    entityId=rec.incident_id,
-                    organizationId=str(organization_id),
-                    payload={"incident_id": rec.incident_id, "status": "ESCALATED_MANUAL_INTERVENTION"},
-                )
+        await broker.publish_event(
+            RootGuardEventEnvelope(
+                eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
+                entityType="INCIDENT",
+                entityId=rec.incident_id,
+                organizationId=str(organization_id),
+                payload={"incident_id": rec.incident_id, "status": next_incident_status},
             )
-            return False
+        )
+        return decision
+
+    @staticmethod
+    def _build_non_verifying_result(
+        rec: RemediationExecutionRecord,
+        execution_id: str,
+        evaluated_at: datetime,
+    ) -> VerificationEvaluationResult:
+        """Map an existing non-VERIFYING record to an idempotent VerificationEvaluationResult."""
+        if rec.status == RemediationExecutionStatus.SUCCESS.value:
+            outcome = VerificationOutcome.VERIFIED_PASS
+        elif rec.status == RemediationExecutionStatus.FAILED_ROLLBACK.value:
+            outcome = VerificationOutcome.VERIFIED_FAIL
+        elif rec.status in (
+            RemediationExecutionStatus.PENDING.value,
+            RemediationExecutionStatus.QUEUED.value,
+            RemediationExecutionStatus.EXECUTING.value,
+        ):
+            outcome = VerificationOutcome.UNVERIFIED_PENDING
+        else:
+            outcome = VerificationOutcome.UNVERIFIED_TIMEOUT
+
+        return VerificationEvaluationResult(
+            outcome=outcome,
+            health_score=rec.health_score_post,
+            sample_count=0,
+            healthy_count=0,
+            degraded_count=0,
+            error_rate=None,
+            avg_latency_ms=None,
+            summary=f"Execution '{execution_id}' already in state '{rec.status}'; skipped duplicate verification.",
+            window_start=_to_utc(rec.verification_started_at),
+            window_end=_to_utc(rec.verification_deadline_at),
+            evaluated_at=evaluated_at,
+        )

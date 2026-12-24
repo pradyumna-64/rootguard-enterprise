@@ -43,6 +43,7 @@ jobs:
       DATABASE_URL: postgresql+psycopg2://rootguard_ci_user:rootguard-ci-ephemeral-pg-pass-2026@127.0.0.1:5432/rootguard_ci_test
       ENABLE_ASYNC_WORKERS: "false"
       REQUIRE_ACTIVE_WORKER_FOR_INGEST: "false"
+      REQUIRE_POSTGRES_CONCURRENCY_TESTS: "1"
 
     steps:
       - name: Checkout repository
@@ -97,6 +98,9 @@ jobs:
             tests/test_audit_hmac_chain.py \
             tests/test_slo_and_error_budget.py \
             tests/test_stage03_render_compat.py \
+            tests/test_stage1a2_remediation_schema.py \
+            tests/test_stage1a2_verification_evaluator.py \
+            tests/test_remediation_critical_hardening.py \
             -v --junitxml=test-results/junit.xml
 
       - name: Upload JUnit XML test report

@@ -151,29 +151,53 @@ def test_e2e_positive_closed_loop_remediation_execution(
     assert decision_res.json()["status"] == "APPROVED"
     assert len(dispatched_calls) == 1
 
-    # Persist genuine healthy telemetry strictly later than execution start, then execute real worker
-    healthy_event = TelemetryEvent(
-        organization_id=uuid.UUID(org_id),
-        source_id=uuid.UUID(source_id),
-        service_id=uuid.UUID(svc_id),
-        event_type="METRIC",
-        metric_name="http_request_duration",
-        latency_ms=40.0,
-        status_code=200,
-        error_count=0,
-        payload_json={"service_name": "payment-gateway"},
-        timestamp=datetime.now(timezone.utc) + timedelta(seconds=10),
-    )
-    db_session.add(healthy_event)
-    db_session.commit()
-
+    # 3. Execute real worker -> advances to VERIFYING with durable deadline (no premature rollback)
     dispatched_exec_id, dispatched_org_id = dispatched_calls[0]
-    worker_ok = asyncio.run(
+    worker_pending = asyncio.run(
         real_worker({}, dispatched_exec_id, dispatched_org_id, db=db_session)
     )
-    assert worker_ok is True
+    assert worker_pending is False
 
-    # 3. Verify RemediationExecutionRecord created and completed with SUCCESS
+    exec_rec = db_session.query(RemediationExecutionRecord).filter(
+        RemediationExecutionRecord.governance_request_id == gov_req.id
+    ).first()
+    assert exec_rec is not None
+    assert exec_rec.status == "VERIFYING"
+    assert exec_rec.health_verification_status == "PENDING"
+    assert exec_rec.verification_started_at is not None
+    assert exec_rec.verification_deadline_at is not None
+
+    # Persist sufficient genuine healthy telemetry strictly within [verification_started_at, verification_deadline_at]
+    for idx in range(3):
+        healthy_ts = exec_rec.verification_started_at + timedelta(seconds=10 + idx)
+        healthy_event = TelemetryEvent(
+            organization_id=uuid.UUID(org_id),
+            source_id=uuid.UUID(source_id),
+            service_id=uuid.UUID(svc_id),
+            event_type="METRIC",
+            metric_name="http_request_duration",
+            latency_ms=40.0,
+            status_code=200,
+            error_count=0,
+            request_count=1,
+            payload_json={"service_name": "payment-gateway"},
+            timestamp=healthy_ts,
+            created_at=healthy_ts,
+        )
+        db_session.add(healthy_event)
+    db_session.commit()
+
+    decision = asyncio.run(
+        RemediationExecutorService().evaluate_and_finalize_verification(
+            db=db_session,
+            execution_id=dispatched_exec_id,
+            organization_id=uuid.UUID(dispatched_org_id),
+            evaluated_at=exec_rec.verification_started_at + timedelta(seconds=15),
+        )
+    )
+    assert decision.outcome.value == "VERIFIED_PASS"
+
+    # 4. Verify RemediationExecutionRecord completed with SUCCESS
     exec_rec = db_session.query(RemediationExecutionRecord).filter(RemediationExecutionRecord.governance_request_id == gov_req.id).first()
     assert exec_rec is not None
     assert exec_rec.status == "SUCCESS"
@@ -304,18 +328,60 @@ def test_post_remediation_health_verification_failure_and_rollback(client: TestC
     db_session.commit()
 
     executor = RemediationExecutorService()
-    # Force health score 45.0 (< 80.0 threshold)
     import asyncio
-    success = asyncio.run(
+    from datetime import timedelta
+    from app.models.telemetry import TelemetryEvent, TelemetrySource
+
+    src = TelemetrySource(
+        organization_id=org_uuid,
+        name="rem-neg-source",
+        source_type="OTLP",
+        is_active=True,
+    )
+    db_session.add(src)
+    db_session.flush()
+
+    initial_success = asyncio.run(
         executor.execute_remediation(
             db=db_session,
             execution_id=exec_rec.id,
             organization_id=org_uuid,
-            force_health_score=45.0,
+        )
+    )
+    assert initial_success is False
+    db_session.refresh(exec_rec)
+    assert exec_rec.status == "VERIFYING"
+
+    # Seed degraded telemetry (error_rate=25.0%, latency=250ms -> health score 45.0 < 80.0)
+    for idx in range(3):
+        ts = exec_rec.verification_started_at + timedelta(seconds=idx + 1)
+        db_session.add(
+            TelemetryEvent(
+                organization_id=org_uuid,
+                source_id=src.id,
+                event_type="METRIC",
+                metric_name="http_latency",
+                latency_ms=250.0,
+                status_code=503,
+                error_count=5,
+                request_count=20,
+                payload_json={"service_name": "payment-gateway"},
+                timestamp=ts,
+                created_at=ts,
+            )
+        )
+    db_session.commit()
+
+    decision = asyncio.run(
+        executor.evaluate_and_finalize_verification(
+            db=db_session,
+            execution_id=exec_rec.id,
+            organization_id=org_uuid,
+            evaluated_at=exec_rec.verification_started_at + timedelta(seconds=5),
         )
     )
 
-    assert success is False
+    assert decision.outcome.value == "VERIFIED_FAIL"
 
     db_session.refresh(exec_rec)
     db_session.refresh(inc)
@@ -497,16 +563,59 @@ def test_worker_stage_checkpointing_and_recovery(client: TestClient, db_session:
 
     executor = RemediationExecutorService()
     import asyncio
-    success = asyncio.run(
+    from datetime import timedelta
+    from app.models.telemetry import TelemetryEvent, TelemetrySource
+
+    src = TelemetrySource(
+        organization_id=org_uuid,
+        name="rem-chk-source",
+        source_type="OTLP",
+        is_active=True,
+    )
+    db_session.add(src)
+    db_session.flush()
+
+    initial_ok = asyncio.run(
         executor.execute_remediation(
             db=db_session,
             execution_id=rec.id,
             organization_id=org_uuid,
-            force_health_score=95.0,
+        )
+    )
+    assert initial_ok is False
+    db_session.refresh(rec)
+    assert rec.status == "VERIFYING"
+    assert rec.current_step == 3
+
+    for idx in range(3):
+        ts = rec.verification_started_at + timedelta(seconds=idx + 1)
+        db_session.add(
+            TelemetryEvent(
+                organization_id=org_uuid,
+                source_id=src.id,
+                event_type="METRIC",
+                metric_name="http_latency",
+                latency_ms=30.0,
+                status_code=200,
+                error_count=0,
+                request_count=1,
+                payload_json={"service_name": "payment-gateway"},
+                timestamp=ts,
+                created_at=ts,
+            )
+        )
+    db_session.commit()
+
+    decision = asyncio.run(
+        executor.evaluate_and_finalize_verification(
+            db=db_session,
+            execution_id=rec.id,
+            organization_id=org_uuid,
+            evaluated_at=rec.verification_started_at + timedelta(seconds=5),
         )
     )
 
-    assert success is True
+    assert decision.outcome.value == "VERIFIED_PASS"
     db_session.refresh(rec)
     assert rec.status == "SUCCESS"
     assert rec.current_step == 3
@@ -931,18 +1040,62 @@ def test_duplicate_execution_attempts_do_not_run_steps_twice(
     db_session.add(exec_rec)
     db_session.commit()
 
-    # First execution succeeds
-    res1 = asyncio.run(
-        process_remediation_execution_closed_loop({}, exec_rec.id, org_id, force_health_score=90.0, db=db_session)
+    # First execution advances steps cleanly to VERIFYING, then persisted healthy telemetry finalizes SUCCESS
+    from datetime import timedelta
+    from app.models.telemetry import TelemetryEvent, TelemetrySource
+
+    src = TelemetrySource(
+        organization_id=org_uuid,
+        name="rem-dup-source",
+        source_type="OTLP",
+        is_active=True,
     )
-    assert res1 is True
+    db_session.add(src)
+    db_session.flush()
+
+    res1 = asyncio.run(
+        process_remediation_execution_closed_loop({}, exec_rec.id, org_id, db=db_session)
+    )
+    assert res1 is False
+    db_session.refresh(exec_rec)
+    assert exec_rec.status == "VERIFYING"
+    assert exec_rec.current_step == 3
+
+    for idx in range(3):
+        ts = exec_rec.verification_started_at + timedelta(seconds=idx + 1)
+        db_session.add(
+            TelemetryEvent(
+                organization_id=org_uuid,
+                source_id=src.id,
+                event_type="METRIC",
+                metric_name="http_latency",
+                latency_ms=30.0,
+                status_code=200,
+                error_count=0,
+                request_count=1,
+                payload_json={"service_name": "payment-gateway"},
+                timestamp=ts,
+                created_at=ts,
+            )
+        )
+    db_session.commit()
+
+    decision = asyncio.run(
+        RemediationExecutorService().evaluate_and_finalize_verification(
+            db=db_session,
+            execution_id=exec_rec.id,
+            organization_id=org_uuid,
+            evaluated_at=exec_rec.verification_started_at + timedelta(seconds=5),
+        )
+    )
+    assert decision.outcome.value == "VERIFIED_PASS"
     db_session.refresh(exec_rec)
     assert exec_rec.status == "SUCCESS"
     assert exec_rec.current_step == 3
 
     # Duplicate execution dispatch on finalized SUCCESS record returns True idempotently without re-executing steps
     res2 = asyncio.run(
-        process_remediation_execution_closed_loop({}, exec_rec.id, org_id, force_health_score=90.0, db=db_session)
+        process_remediation_execution_closed_loop({}, exec_rec.id, org_id, db=db_session)
     )
     assert res2 is True
     db_session.refresh(exec_rec)
@@ -1179,18 +1332,60 @@ def test_remediation_worker_and_executor_accept_policy_engine_approved(db_sessio
     db_session.add(exec_rec)
     db_session.commit()
 
-    # Worker executes policy-engine-approved request
+    from datetime import timedelta
+    from app.models.telemetry import TelemetryEvent, TelemetrySource
+
+    src = TelemetrySource(
+        organization_id=org.id,
+        name="rem-auto-source",
+        source_type="OTLP",
+        is_active=True,
+    )
+    db_session.add(src)
+    db_session.flush()
+
+    # Worker executes policy-engine-approved request into VERIFYING, then verified healthy telemetry resolves it
     res = asyncio.run(
-        process_remediation_execution_closed_loop(
-            {}, exec_rec.id, org_id, force_health_score=95.0, db=db_session
+        process_remediation_execution_closed_loop({}, exec_rec.id, org_id, db=db_session)
+    )
+    assert res is False
+    db_session.refresh(exec_rec)
+    assert exec_rec.status == "VERIFYING"
+    assert exec_rec.current_step == 3
+
+    for idx in range(3):
+        ts = exec_rec.verification_started_at + timedelta(seconds=idx + 1)
+        db_session.add(
+            TelemetryEvent(
+                organization_id=org.id,
+                source_id=src.id,
+                event_type="METRIC",
+                metric_name="http_latency",
+                latency_ms=40.0,
+                status_code=200,
+                error_count=0,
+                request_count=1,
+                payload_json={"service_name": "payment-gateway"},
+                timestamp=ts,
+                created_at=ts,
+            )
+        )
+    db_session.commit()
+
+    decision = asyncio.run(
+        RemediationExecutorService().evaluate_and_finalize_verification(
+            db=db_session,
+            execution_id=exec_rec.id,
+            organization_id=org.id,
+            evaluated_at=exec_rec.verification_started_at + timedelta(seconds=5),
         )
     )
-    assert res is True
+    assert decision.outcome.value == "VERIFIED_PASS"
 
     db_session.refresh(exec_rec)
     assert exec_rec.status == "SUCCESS"
     assert exec_rec.current_step == 3
-    assert exec_rec.health_score_post == 95.0
+    assert exec_rec.health_score_post >= 80.0
 
 
 # ============================================================================

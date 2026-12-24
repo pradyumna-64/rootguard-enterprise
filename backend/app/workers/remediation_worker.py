@@ -109,7 +109,6 @@ async def process_remediation_execution_closed_loop(
     ctx: Dict[str, Any],
     execution_id_str: str,
     org_id_str: str,
-    force_health_score: Optional[float] = None,
     db: Optional[Session] = None,
 ) -> bool:
     """Execute background remediation execution pipeline with stage checkpointing."""
@@ -309,7 +308,6 @@ async def process_remediation_execution_closed_loop(
             db=db,
             execution_id=execution_id_str,
             organization_id=org_uuid,
-            force_health_score=force_health_score,
         )
 
         return success

@@ -208,7 +208,6 @@ class TaskQueueService:
         self,
         execution_id: str,
         organization_id: UUID,
-        force_health_score: Optional[float] = None,
     ) -> bool:
         """Enqueue remediation execution job to Redis ARQ."""
         if not getattr(settings, "ENABLE_ASYNC_WORKERS", False):
@@ -221,7 +220,6 @@ class TaskQueueService:
                 "process_remediation_execution_closed_loop",
                 execution_id,
                 str(organization_id),
-                force_health_score,
                 _job_id=job_id,
             )
             if job is None and not await pool.exists(f"arq:job:{job_id}"):

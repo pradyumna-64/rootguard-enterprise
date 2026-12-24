@@ -356,6 +356,9 @@ def test_scheduled_remediation_uses_independent_session_and_closes_on_success_an
     db_session.commit()
     exec_id = exec_rec.id
     org_id_str = str(org.id)
+    src_id = _src.id
+    svc_id = svc.id
+    svc_name = svc.name
     inc_id_str = inc_id
     gov_id_str = gov.id
 
@@ -388,20 +391,57 @@ def test_scheduled_remediation_uses_independent_session_and_closes_on_success_an
     db_session.close()
     ok = _run_async(
         remediation_worker_mod.process_remediation_execution_closed_loop(
-            {}, exec_id, org_id_str, force_health_score=95.0
+            {}, exec_id, org_id_str
         )
     )
-    assert ok is True
+    assert ok is False
     assert session_events["opened"] == 1
     assert session_events["closed"] == 1
 
-    # Verify independent session persisted SUCCESS without caller session
+    # Verify independent session persisted VERIFYING without caller session, then finalize using persisted telemetry
+    from datetime import timedelta
+    from app.models.telemetry import TelemetryEvent
+    from app.services.remediation_executor import RemediationExecutorService
+
     verify_db = base_factory()
     try:
         refreshed = verify_db.query(RemediationExecutionRecord).filter(
             RemediationExecutionRecord.id == exec_id
         ).first()
         assert refreshed is not None
+        assert refreshed.status == "VERIFYING"
+        assert refreshed.verification_started_at is not None
+
+        for idx in range(3):
+            ev_ts = refreshed.verification_started_at + timedelta(seconds=idx + 1)
+            verify_db.add(
+                TelemetryEvent(
+                    organization_id=uuid.UUID(org_id_str),
+                    source_id=src_id,
+                    service_id=svc_id,
+                    event_type="METRIC",
+                    metric_name="http_latency",
+                    latency_ms=30.0,
+                    status_code=200,
+                    error_count=0,
+                    request_count=1,
+                    payload_json={"service_name": svc_name},
+                    timestamp=ev_ts,
+                    created_at=ev_ts,
+                )
+            )
+        verify_db.commit()
+
+        decision = _run_async(
+            RemediationExecutorService().evaluate_and_finalize_verification(
+                db=verify_db,
+                execution_id=exec_id,
+                organization_id=uuid.UUID(org_id_str),
+                evaluated_at=refreshed.verification_started_at + timedelta(seconds=5),
+            )
+        )
+        assert decision.outcome.value == "VERIFIED_PASS"
+        verify_db.refresh(refreshed)
         assert refreshed.status == "SUCCESS"
     finally:
         verify_db.close()

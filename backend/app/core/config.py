@@ -366,6 +366,40 @@ class Settings(BaseSettings):
     WORKER_STARTUP_RETRY_BASE_SECONDS: float = 0.5
     REQUIRE_ACTIVE_WORKER_FOR_INGEST: bool = False
     ENABLE_SHARED_HEALTH_ACCUMULATOR: bool = False
+    REMEDIATION_VERIFICATION_WINDOW_SECONDS: int = 120
+    # Conservative defaults derived from TelemetryNormalizerService contract (each single-request
+    # event defaults to request_count=1; aggregate buckets carry explicit request_count >= 1).
+    # Requiring >= 3 independent in-window observations AND >= 3 represented requests prevents
+    # one transient probe or single bucket from resolving an incident.
+    REMEDIATION_VERIFICATION_MIN_SAMPLES: int = 3
+    REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME: int = 3
+
+    @field_validator("REMEDIATION_VERIFICATION_WINDOW_SECONDS")
+    @classmethod
+    def validate_remediation_verification_window(cls, v: int) -> int:
+        if v < 1 or v > 3600:
+            raise ValueError(
+                "REMEDIATION_VERIFICATION_WINDOW_SECONDS must be between 1 and 3600 seconds."
+            )
+        return v
+
+    @field_validator("REMEDIATION_VERIFICATION_MIN_SAMPLES")
+    @classmethod
+    def validate_remediation_verification_min_samples(cls, v: int) -> int:
+        if v < 1 or v > 1000:
+            raise ValueError(
+                "REMEDIATION_VERIFICATION_MIN_SAMPLES must be between 1 and 1000."
+            )
+        return v
+
+    @field_validator("REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME")
+    @classmethod
+    def validate_remediation_verification_min_request_volume(cls, v: int) -> int:
+        if v < 1 or v > 1000000:
+            raise ValueError(
+                "REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME must be between 1 and 1000000."
+            )
+        return v
 
     model_config = SettingsConfigDict(
         env_file=".env",
