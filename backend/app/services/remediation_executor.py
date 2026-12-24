@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from uuid import UUID
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.models.governance import GovernanceApprovalRequest, GovernanceAuditLog
 from app.models.incident import IncidentRecord
@@ -389,7 +390,8 @@ class RemediationExecutorService:
         # 3. Stage 2: Step-by-Step Simulated Execution with Checkpointing
         start_step = rec.current_step
         for idx in range(start_step, rec.total_steps):
-            step_info = steps[idx]
+            current_steps = [dict(s) if isinstance(s, dict) else s for s in (rec.step_details or [])]
+            step_info = current_steps[idx] if idx < len(current_steps) else steps[idx]
             step_num = idx + 1
             rec.current_step = step_num
             rec.last_heartbeat = datetime.now(timezone.utc)
@@ -401,9 +403,12 @@ class RemediationExecutorService:
             logs_list.append(step_log)
             rec.execution_logs = "\n".join(logs_list)
 
-            # Mark step complete in details
-            step_info["status"] = "COMPLETED"
-            step_info["executed_at"] = datetime.now(timezone.utc).isoformat()
+            # Mark step complete in persisted JSON list (re-read after commits in prior stages/iterations)
+            if isinstance(step_info, dict):
+                step_info["status"] = "COMPLETED"
+                step_info["executed_at"] = datetime.now(timezone.utc).isoformat()
+            rec.step_details = current_steps
+            flag_modified(rec, "step_details")
             db.commit()
 
             # Broadcast step completed SSE

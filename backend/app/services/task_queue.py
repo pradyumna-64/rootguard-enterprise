@@ -208,6 +208,7 @@ class TaskQueueService:
         self,
         execution_id: str,
         organization_id: UUID,
+        retry_count: int = 0,
     ) -> bool:
         """Enqueue remediation execution job to Redis ARQ."""
         if not getattr(settings, "ENABLE_ASYNC_WORKERS", False):
@@ -215,7 +216,11 @@ class TaskQueueService:
 
         try:
             pool, _, _ = await self.verify_queue_ready()
-            job_id = f"rem-job-{execution_id}"
+            job_id = (
+                f"rem-job-{execution_id}-retry-{retry_count}"
+                if retry_count > 0
+                else f"rem-job-{execution_id}"
+            )
             job = await pool.enqueue_job(
                 "process_remediation_execution_closed_loop",
                 execution_id,

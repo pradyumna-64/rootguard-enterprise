@@ -59,6 +59,12 @@ class RemediationExecutionStateResponse(BaseModel):
     governance_status: Optional[str] = None
     reviewer: Optional[str] = None
     completed_at: Optional[str] = None
+    retry_count: int = 0
+    max_retries: int = 3
+    last_error: Optional[str] = None
+    started_at: Optional[str] = None
+    verification_started_at: Optional[str] = None
+    verification_deadline_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)
 
