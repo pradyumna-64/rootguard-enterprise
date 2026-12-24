@@ -103,6 +103,7 @@ jobs:
             tests/test_stage1a2_reconciliation.py \
             tests/test_stage1a24_retry_lifecycle.py \
             tests/test_remediation_critical_hardening.py \
+            tests/test_stage1a25_governance_enqueue.py \
             -v --junitxml=test-results/junit.xml
 
       - name: Upload JUnit XML test report

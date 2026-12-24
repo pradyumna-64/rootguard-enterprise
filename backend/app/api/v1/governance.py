@@ -1,6 +1,8 @@
 """Governance & Policy Audit API Routes (Sprint F5.8)."""
 
+import asyncio
 from datetime import datetime, timezone
+import logging
 from typing import List, Optional, Set
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -22,6 +24,217 @@ from app.workers.remediation_worker import (
 )
 
 router = APIRouter(prefix="/governance", tags=["Policy & Governance"])
+logger = logging.getLogger(__name__)
+
+
+def _to_approval_response(db_req: GovernanceApprovalRequest) -> ApprovalRequestResponse:
+    """Serialize a GovernanceApprovalRequest row cleanly for API responses."""
+    return ApprovalRequestResponse(
+        id=db_req.id,
+        incident_id=db_req.incident_id,
+        service_name=db_req.service_name,
+        remediation_plan_id=db_req.remediation_plan_id,
+        action_title=db_req.action_title,
+        risk_level=db_req.risk_level,
+        sign_off_level=db_req.sign_off_level,
+        status=db_req.status,
+        reviewer=db_req.reviewer,
+        justification=db_req.justification,
+        created_at=db_req.created_at.isoformat() if db_req.created_at else None,
+    )
+
+
+def _compensate_failed_approval_enqueue(
+    db: Session,
+    *,
+    request_id: str,
+    organization_id: UUID,
+    execution_id: str,
+    incident_id: str,
+    prev_req_status: str,
+    prev_req_reviewer: Optional[str],
+    prev_req_justification: Optional[str],
+    prev_inc_status: Optional[str],
+    new_inc_status: Optional[str],
+    actor_email: str,
+    que_err: Exception,
+) -> tuple[bool, str]:
+    """Conditionally compensate a committed approval when async job enqueue fails.
+
+    Reverts the request to its prior status, moves the unstarted PENDING execution to
+    FAILED without deleting history, restores IncidentRecord state if unchanged, and
+    records an atomic audit entry. Never commits an unaudited reversion.
+    """
+    from app.models.incident import IncidentRecord
+    from app.models.remediation import RemediationExecutionRecord, RemediationExecutionStatus
+
+    comp_now = datetime.now(timezone.utc)
+    locked_req = (
+        db.query(GovernanceApprovalRequest)
+        .filter(
+            GovernanceApprovalRequest.id == request_id,
+            GovernanceApprovalRequest.organization_id == organization_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    locked_exec = (
+        db.query(RemediationExecutionRecord)
+        .filter(
+            RemediationExecutionRecord.id == execution_id,
+            RemediationExecutionRecord.organization_id == organization_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    if (
+        not locked_req
+        or locked_req.status != "APPROVED"
+        or not locked_exec
+        or locked_exec.status != RemediationExecutionStatus.PENDING.value
+        or locked_exec.governance_request_id != request_id
+    ):
+        db.rollback()
+        return False, "concurrent_state_change"
+
+    comp_gov_rows = (
+        db.query(GovernanceApprovalRequest)
+        .filter(
+            GovernanceApprovalRequest.id == request_id,
+            GovernanceApprovalRequest.organization_id == organization_id,
+            GovernanceApprovalRequest.status == "APPROVED",
+        )
+        .update(
+            {
+                "status": prev_req_status,
+                "reviewer": prev_req_reviewer,
+                "justification": prev_req_justification,
+                "updated_at": comp_now,
+            },
+            synchronize_session=False,
+        )
+    )
+    comp_exec_rows = (
+        db.query(RemediationExecutionRecord)
+        .filter(
+            RemediationExecutionRecord.id == execution_id,
+            RemediationExecutionRecord.organization_id == organization_id,
+            RemediationExecutionRecord.status == RemediationExecutionStatus.PENDING.value,
+            RemediationExecutionRecord.governance_request_id == request_id,
+        )
+        .update(
+            {
+                "status": RemediationExecutionStatus.FAILED.value,
+                "last_error": f"Approval enqueue unavailable: {que_err}",
+                "last_heartbeat": comp_now,
+                "updated_at": comp_now,
+            },
+            synchronize_session=False,
+        )
+    )
+    if comp_gov_rows != 1 or comp_exec_rows != 1:
+        db.rollback()
+        return False, "concurrent_state_change"
+
+    if incident_id and prev_inc_status is not None and new_inc_status is not None:
+        locked_inc = (
+            db.query(IncidentRecord)
+            .filter(
+                IncidentRecord.id == incident_id,
+                IncidentRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if locked_inc and locked_inc.status == new_inc_status:
+            locked_inc.status = prev_inc_status
+
+    try:
+        AuditChainService.create_audit_entry(
+            db=db,
+            organization_id=organization_id,
+            event_type="REMEDIATION_APPROVAL_ENQUEUE_FAILED",
+            description=(
+                f"Request {request_id} execution {execution_id} enqueue failed ({type(que_err).__name__}); "
+                f"reverted request to '{prev_req_status}' and marked execution FAILED."
+            ),
+            actor=actor_email,
+            incident_id=incident_id,
+        )
+    except Exception as audit_exc:
+        db.rollback()
+        logger.warning(
+            "Approval enqueue compensation audit failed for request_id=%s execution_id=%s (%s); retaining committed state",
+            request_id,
+            execution_id,
+            type(audit_exc).__name__,
+        )
+        return False, f"compensation_audit_failed:{type(audit_exc).__name__}"
+
+    return True, "compensated"
+
+
+async def _publish_governance_decision_events(
+    *,
+    request_id: str,
+    organization_id: UUID,
+    new_status: str,
+    reviewer: str,
+    justification: Optional[str],
+    audit_entry: GovernanceAuditLog,
+    incident_id: Optional[str],
+    incident_status: Optional[str],
+) -> None:
+    """Broadcast governance decision, audit, and incident status SSE events cleanly."""
+    try:
+        from app.schemas.events import RootGuardEventEnvelope, RootGuardEventType
+        from app.services.event_publisher import get_event_publisher
+
+        pub = get_event_publisher()
+        await pub.publish_event(
+            RootGuardEventEnvelope(
+                eventType=RootGuardEventType.GOVERNANCE_DECISION_SUBMITTED,
+                entityType="GOVERNANCE_REQUEST",
+                entityId=request_id,
+                organizationId=str(organization_id),
+                payload={
+                    "request_id": request_id,
+                    "status": new_status,
+                    "reviewer": reviewer,
+                    "justification": justification,
+                },
+            )
+        )
+        await pub.publish_event(
+            RootGuardEventEnvelope(
+                eventType=RootGuardEventType.GOVERNANCE_AUDIT_LOG_APPENDED,
+                entityType="AUDIT_LOG",
+                entityId=str(audit_entry.id),
+                organizationId=str(organization_id),
+                payload={
+                    "audit_id": str(audit_entry.id),
+                    "incident_id": incident_id,
+                    "event_type": audit_entry.event_type,
+                    "actor": audit_entry.actor,
+                },
+            )
+        )
+        if incident_id and incident_status:
+            await pub.publish_event(
+                RootGuardEventEnvelope(
+                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
+                    entityType="INCIDENT",
+                    entityId=incident_id,
+                    organizationId=str(organization_id),
+                    payload={"incident_id": incident_id, "status": incident_status},
+                )
+            )
+    except Exception as exc:
+        logger.warning(
+            "Failed to publish governance decision SSE event for request_id=%s (%s)",
+            request_id,
+            type(exc).__name__,
+        )
 
 
 # Authorization mapping of sign-off levels to roles permitted to execute decisions
@@ -226,52 +439,141 @@ async def submit_governance_decision(
             detail=f"Approval request '{request_id}' not found.",
         )
 
+    # Capture scalar identifiers before any rollback so post-rollback queries never trigger expired ORM reloads
+    req_org_id = db_req.organization_id
+
     # RG-SEC-001: Enforce role-based authorization based on request's sign_off_level and exact organization
     verify_governance_decision_authorization(
         current_user=current_user,
-        organization_id=db_req.organization_id,
+        organization_id=req_org_id,
         sign_off_level=db_req.sign_off_level,
         db=db,
     )
 
-    # If decision is already finalized, return deterministic response without double-execution or duplicate audit logs
+    # If decision is already finalized, serialize response before rolling back so expired attributes are never reloaded
     if db_req.status in ["APPROVED", "REJECTED"]:
-        return ApprovalRequestResponse(
-            id=db_req.id,
-            incident_id=db_req.incident_id,
-            service_name=db_req.service_name,
-            remediation_plan_id=db_req.remediation_plan_id,
-            action_title=db_req.action_title,
-            risk_level=db_req.risk_level,
-            sign_off_level=db_req.sign_off_level,
-            status=db_req.status,
-            reviewer=db_req.reviewer,
-            justification=db_req.justification,
-            created_at=db_req.created_at.isoformat() if db_req.created_at else None,
-        )
+        finalized_response = _to_approval_response(db_req)
+        db.rollback()
+        return finalized_response
+
+    from app.core.config import settings
+    from app.models.incident import IncidentRecord
+    from app.models.remediation import RemediationExecutionRecord, RemediationExecutionStatus
+    from app.services.task_queue import QueueUnavailableException, get_task_queue_service
+
+    queue_svc = get_task_queue_service()
+    is_async = bool(getattr(settings, "ENABLE_ASYNC_WORKERS", False))
+
+    # Fail closed before DB mutation/commit when async workers are enabled and queue is unavailable.
+    if decision_choice == "APPROVE" and is_async:
+        try:
+            await queue_svc.verify_queue_ready()
+        except QueueUnavailableException as que_err:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(que_err),
+                headers={"Retry-After": "5"},
+            ) from que_err
 
     reviewer_identity = req.reviewer or current_user.email
     if "POLICY_ENGINE" in reviewer_identity.upper():
         reviewer_identity = current_user.email
 
     new_status = "APPROVED" if decision_choice == "APPROVE" else "REJECTED"
-    db_req.status = new_status
-    db_req.reviewer = reviewer_identity
-    db_req.justification = req.justification
+    prev_req_status = db_req.status
+    prev_req_reviewer = db_req.reviewer
+    prev_req_justification = db_req.justification
+    now = datetime.now(timezone.utc)
 
-    # Update associated Incident status and handle execution enqueueing
-    from app.models.incident import IncidentRecord
-    from app.models.remediation import RemediationExecutionRecord
+    # Acquire downstream locks in deterministic global order (Execution -> Incident) before mutating state
+    exec_record: Optional[RemediationExecutionRecord] = None
+    should_dispatch_execution = False
+    if decision_choice == "APPROVE":
+        exec_id = f"REM-EXEC-{db_req.incident_id.replace('INC-', '')}"
+        exec_record = (
+            db.query(RemediationExecutionRecord)
+            .filter(
+                RemediationExecutionRecord.id == exec_id,
+                RemediationExecutionRecord.organization_id == req_org_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        if not exec_record:
+            foreign_collision = (
+                db.query(RemediationExecutionRecord.id)
+                .filter(
+                    RemediationExecutionRecord.id == exec_id,
+                    RemediationExecutionRecord.organization_id != req_org_id,
+                )
+                .first()
+            )
+            if foreign_collision:
+                exec_id = f"{exec_id}-{request_id.replace('REQ-APP-', '')[:6]}"
+                exec_record = (
+                    db.query(RemediationExecutionRecord)
+                    .filter(
+                        RemediationExecutionRecord.id == exec_id,
+                        RemediationExecutionRecord.organization_id == req_org_id,
+                    )
+                    .with_for_update()
+                    .first()
+                )
 
-    inc = db.query(IncidentRecord).filter(IncidentRecord.id == db_req.incident_id).first()
+    inc = (
+        db.query(IncidentRecord)
+        .filter(
+            IncidentRecord.id == db_req.incident_id,
+            IncidentRecord.organization_id == req_org_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    prev_inc_status = inc.status if inc else None
+    new_inc_status: Optional[str] = None
 
-    exec_record = None
+    # Conditional transition prevents duplicate creation/enqueue under concurrent requests (PostgreSQL & SQLite)
+    updated_gov_rows = (
+        db.query(GovernanceApprovalRequest)
+        .filter(
+            GovernanceApprovalRequest.id == request_id,
+            GovernanceApprovalRequest.organization_id == req_org_id,
+            GovernanceApprovalRequest.status.notin_(["APPROVED", "REJECTED"]),
+        )
+        .update(
+            {
+                "status": new_status,
+                "reviewer": reviewer_identity,
+                "justification": req.justification,
+                "updated_at": now,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated_gov_rows != 1:
+        db.rollback()
+        latest_req = (
+            db.query(GovernanceApprovalRequest)
+            .filter(
+                GovernanceApprovalRequest.id == request_id,
+                GovernanceApprovalRequest.organization_id == req_org_id,
+            )
+            .first()
+        )
+        if latest_req and latest_req.status in ["APPROVED", "REJECTED"]:
+            return _to_approval_response(latest_req)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval request '{request_id}' state changed concurrently.",
+        )
+
     if decision_choice == "APPROVE":
         if inc:
             inc.status = "EXECUTING_REMEDIATION"
+            if prev_inc_status != "EXECUTING_REMEDIATION":
+                new_inc_status = "EXECUTING_REMEDIATION"
 
-        exec_id = f"REM-EXEC-{db_req.incident_id.replace('INC-', '')}"
-        exec_record = db.query(RemediationExecutionRecord).filter(RemediationExecutionRecord.id == exec_id).first()
         if not exec_record:
             target_svc = db_req.service_name or (inc.service_name if inc else "my-checkout-service")
 
@@ -331,107 +633,125 @@ async def submit_governance_decision(
                 incident_id=db_req.incident_id,
                 remediation_plan_id=db_req.remediation_plan_id,
                 governance_request_id=db_req.id,
-                status="PENDING",
+                status=RemediationExecutionStatus.PENDING.value,
                 current_step=0,
                 total_steps=len(dyn_steps),
                 step_details=dyn_steps,
+                last_heartbeat=now,
             )
             db.add(exec_record)
+            should_dispatch_execution = True
+        elif (
+            exec_record.governance_request_id == db_req.id
+            and exec_record.status == RemediationExecutionStatus.FAILED.value
+            and exec_record.started_at is None
+            and exec_record.current_step == 0
+            and (exec_record.last_error or "").startswith("Approval enqueue unavailable:")
+        ):
+            exec_record.status = RemediationExecutionStatus.PENDING.value
+            exec_record.last_error = None
+            exec_record.last_heartbeat = now
+            exec_record.updated_at = now
+            should_dispatch_execution = True
+        elif exec_record.status in [
+            RemediationExecutionStatus.PENDING.value,
+            RemediationExecutionStatus.QUEUED.value,
+        ]:
+            should_dispatch_execution = True
 
     else:
         # REJECT path: never execute remediation, transition incident to ESCALATED_MANUAL_INTERVENTION
         if inc:
             inc.status = "ESCALATED_MANUAL_INTERVENTION"
+            new_inc_status = "ESCALATED_MANUAL_INTERVENTION"
 
-    # Log audit event via AuditChainService
-    audit_entry = AuditChainService.create_audit_entry(
-        db=db,
-        organization_id=db_req.organization_id,
-        event_type=f"DECISION_{new_status}",
-        description=f"Request {request_id} ({db_req.action_title}) was {new_status}. Justification: {req.justification}",
-        actor=req.reviewer or current_user.email,
-        incident_id=db_req.incident_id,
-    )
+    # Log audit event via AuditChainService (commits approval, execution, incident, and audit atomically)
+    try:
+        audit_entry = AuditChainService.create_audit_entry(
+            db=db,
+            organization_id=db_req.organization_id,
+            event_type=f"DECISION_{new_status}",
+            description=f"Request {request_id} ({db_req.action_title}) was {new_status}. Justification: {req.justification}",
+            actor=reviewer_identity,
+            incident_id=db_req.incident_id,
+        )
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(db_req)
 
-    # Publish real-time operational state events
-    try:
-        import asyncio
-        from app.schemas.events import RootGuardEventEnvelope, RootGuardEventType
-        from app.services.event_publisher import get_event_publisher
+    sse_inc_status = new_inc_status or (
+        "EXECUTING_REMEDIATION"
+        if decision_choice == "APPROVE" and inc
+        else ("ESCALATED_MANUAL_INTERVENTION" if decision_choice == "REJECT" and inc else None)
+    )
 
-        pub = get_event_publisher()
-        await pub.publish_event(
-            RootGuardEventEnvelope(
-                eventType=RootGuardEventType.GOVERNANCE_DECISION_SUBMITTED,
-                entityType="GOVERNANCE_REQUEST",
-                entityId=request_id,
-                organizationId=str(db_req.organization_id),
-                payload={
-                    "request_id": request_id,
-                    "status": new_status,
-                    "reviewer": req.reviewer or current_user.email,
-                    "justification": req.justification,
-                },
-            )
-        )
-        await pub.publish_event(
-            RootGuardEventEnvelope(
-                eventType=RootGuardEventType.GOVERNANCE_AUDIT_LOG_APPENDED,
-                entityType="AUDIT_LOG",
-                entityId=str(audit_entry.id),
-                organizationId=str(db_req.organization_id),
-                payload={
-                    "audit_id": str(audit_entry.id),
-                    "incident_id": db_req.incident_id,
-                    "event_type": audit_entry.event_type,
-                    "actor": audit_entry.actor,
-                },
-            )
-        )
-        if decision_choice == "APPROVE" and inc:
-            await pub.publish_event(
-                RootGuardEventEnvelope(
-                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
-                    entityType="INCIDENT",
-                    entityId=inc.id,
-                    organizationId=str(db_req.organization_id),
-                    payload={"incident_id": inc.id, "status": "EXECUTING_REMEDIATION"},
-                )
-            )
-        elif decision_choice == "REJECT" and inc:
-            await pub.publish_event(
-                RootGuardEventEnvelope(
-                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
-                    entityType="INCIDENT",
-                    entityId=inc.id,
-                    organizationId=str(db_req.organization_id),
-                    payload={"incident_id": inc.id, "status": "ESCALATED_MANUAL_INTERVENTION"},
-                )
-            )
-    except Exception:
-        pass
-
-    # Trigger background worker execution if APPROVED
-    if decision_choice == "APPROVE" and exec_record:
-        from app.core.config import settings
-        from app.services.task_queue import QueueUnavailableException, get_task_queue_service
-
-        queue_svc = get_task_queue_service()
-        is_async = getattr(settings, "ENABLE_ASYNC_WORKERS", False)
-
+    if decision_choice == "APPROVE" and exec_record and should_dispatch_execution:
         if is_async:
             try:
                 await queue_svc.enqueue_remediation_execution_job(
-                    exec_record.id, db_req.organization_id
+                    exec_record.id,
+                    db_req.organization_id,
+                    retry_count=exec_record.retry_count,
                 )
             except QueueUnavailableException as que_err:
+                compensated, comp_reason = _compensate_failed_approval_enqueue(
+                    db,
+                    request_id=request_id,
+                    organization_id=db_req.organization_id,
+                    execution_id=exec_record.id,
+                    incident_id=db_req.incident_id,
+                    prev_req_status=prev_req_status,
+                    prev_req_reviewer=prev_req_reviewer,
+                    prev_req_justification=prev_req_justification,
+                    prev_inc_status=prev_inc_status,
+                    new_inc_status=new_inc_status,
+                    actor_email=reviewer_identity,
+                    que_err=que_err,
+                )
+                if compensated:
+                    err_detail = (
+                        f"{que_err} Approval request was reverted to '{prev_req_status}' "
+                        f"and execution '{exec_record.id}' marked FAILED."
+                    )
+                elif comp_reason == "concurrent_state_change":
+                    err_detail = (
+                        f"{que_err} Compensation skipped because request '{request_id}' or "
+                        f"execution '{exec_record.id}' already transitioned concurrently."
+                    )
+                else:
+                    err_detail = (
+                        f"{que_err} Compensation could not be audited and was rolled back; "
+                        f"execution '{exec_record.id}' remains in PENDING state pending recovery."
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=str(que_err),
+                    detail=err_detail,
                     headers={"Retry-After": "5"},
                 ) from que_err
+
+            await _publish_governance_decision_events(
+                request_id=request_id,
+                organization_id=db_req.organization_id,
+                new_status=new_status,
+                reviewer=reviewer_identity,
+                justification=req.justification,
+                audit_entry=audit_entry,
+                incident_id=inc.id if inc else None,
+                incident_status=sse_inc_status,
+            )
         else:
+            await _publish_governance_decision_events(
+                request_id=request_id,
+                organization_id=db_req.organization_id,
+                new_status=new_status,
+                reviewer=reviewer_identity,
+                justification=req.justification,
+                audit_entry=audit_entry,
+                incident_id=inc.id if inc else None,
+                incident_status=sse_inc_status,
+            )
             try:
                 loop = asyncio.get_running_loop()
                 task = loop.create_task(
@@ -444,20 +764,19 @@ async def submit_governance_decision(
                 await process_remediation_execution_closed_loop(
                     {}, exec_record.id, str(db_req.organization_id)
                 )
+    else:
+        await _publish_governance_decision_events(
+            request_id=request_id,
+            organization_id=db_req.organization_id,
+            new_status=new_status,
+            reviewer=reviewer_identity,
+            justification=req.justification,
+            audit_entry=audit_entry,
+            incident_id=inc.id if inc else None,
+            incident_status=sse_inc_status,
+        )
 
-    return ApprovalRequestResponse(
-        id=db_req.id,
-        incident_id=db_req.incident_id,
-        service_name=db_req.service_name,
-        remediation_plan_id=db_req.remediation_plan_id,
-        action_title=db_req.action_title,
-        risk_level=db_req.risk_level,
-        sign_off_level=db_req.sign_off_level,
-        status=db_req.status,
-        reviewer=db_req.reviewer,
-        justification=db_req.justification,
-        created_at=db_req.created_at.isoformat() if db_req.created_at else None,
-    )
+    return _to_approval_response(db_req)
 
 
 @router.get(
