@@ -82,6 +82,16 @@ async def _workerless_remediation_reconciliation_loop(
                     "Worker-less remediation reconciliation sweep failed (%s)",
                     type(exc).__name__,
                 )
+            try:
+                with db_factory() as db:
+                    await reconciler.reconcile_stalled_executions(db, batch_size=batch_size)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Worker-less remediation stalled-execution sweep failed (%s)",
+                    type(exc).__name__,
+                )
     except asyncio.CancelledError:
         pass
 

@@ -81,6 +81,13 @@ async def _watchdog_reaper_loop(
             except Exception as exc:
                 logger.warning("Remediation expiration reconciliation sweep failed: %s", type(exc).__name__)
             try:
+                with db_factory() as db:
+                    await reconciler.reconcile_stalled_executions(db)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Remediation stalled-execution recovery sweep failed: %s", type(exc).__name__)
+            try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=interval_seconds)
             except asyncio.TimeoutError:
                 continue

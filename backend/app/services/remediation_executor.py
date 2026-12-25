@@ -388,83 +388,179 @@ class RemediationExecutorService:
             )
 
         # 3. Stage 2: Step-by-Step Simulated Execution with Checkpointing
+        plan_id = rec.remediation_plan_id
+        inc_id = rec.incident_id
+        total_steps = rec.total_steps
         start_step = rec.current_step
-        for idx in range(start_step, rec.total_steps):
-            current_steps = [dict(s) if isinstance(s, dict) else s for s in (rec.step_details or [])]
+        for idx in range(start_step, total_steps):
+            locked_step_rec = (
+                db.query(RemediationExecutionRecord)
+                .filter(
+                    RemediationExecutionRecord.id == execution_id,
+                    RemediationExecutionRecord.organization_id == organization_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if not locked_step_rec:
+                db.rollback()
+                return False
+
+            db.refresh(locked_step_rec)
+            if locked_step_rec.status != RemediationExecutionStatus.EXECUTING.value:
+                logger.warning(
+                    "Aborting late step persistence for execution '%s': record is now in state '%s'.",
+                    execution_id,
+                    locked_step_rec.status,
+                )
+                db.rollback()
+                return False
+
+            current_steps = [
+                dict(s) if isinstance(s, dict) else s for s in (locked_step_rec.step_details or steps)
+            ]
             step_info = current_steps[idx] if idx < len(current_steps) else steps[idx]
             step_num = idx + 1
-            rec.current_step = step_num
-            rec.last_heartbeat = datetime.now(timezone.utc)
+            step_now = datetime.now(timezone.utc)
 
             step_log = (
-                f"[{datetime.now(timezone.utc).isoformat()}] [SIMULATED STEP {step_num}/{rec.total_steps}] "
+                f"[{step_now.isoformat()}] [SIMULATED STEP {step_num}/{total_steps}] "
                 f"Executing: '{step_info.get('name')}' via {step_info.get('simulated_command')}. Result: SUCCESS (100% Simulated)."
             )
-            logs_list.append(step_log)
-            rec.execution_logs = "\n".join(logs_list)
+            existing_logs = (locked_step_rec.execution_logs or "").splitlines()
+            existing_logs.append(step_log)
+            updated_step_logs = "\n".join(existing_logs)
 
-            # Mark step complete in persisted JSON list (re-read after commits in prior stages/iterations)
+            # Mark step complete in persisted JSON list only while row remains EXECUTING
             if isinstance(step_info, dict):
                 step_info["status"] = "COMPLETED"
-                step_info["executed_at"] = datetime.now(timezone.utc).isoformat()
-            rec.step_details = current_steps
-            flag_modified(rec, "step_details")
+                step_info["executed_at"] = step_now.isoformat()
+
+            updated_step_rows = (
+                db.query(RemediationExecutionRecord)
+                .filter(
+                    RemediationExecutionRecord.id == execution_id,
+                    RemediationExecutionRecord.organization_id == organization_id,
+                    RemediationExecutionRecord.status == RemediationExecutionStatus.EXECUTING.value,
+                )
+                .update(
+                    {
+                        "current_step": step_num,
+                        "last_heartbeat": step_now,
+                        "execution_logs": updated_step_logs,
+                        "step_details": current_steps,
+                        "updated_at": step_now,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            if updated_step_rows != 1:
+                db.rollback()
+                return False
             db.commit()
 
-            # Broadcast step completed SSE
+            # Broadcast step completed SSE strictly after conditional step commit
             await broker.publish_event(
                 RootGuardEventEnvelope(
                     eventType=RootGuardEventType.REMEDIATION_STEP_COMPLETED,
                     entityType="REMEDIATION_PLAN",
-                    entityId=rec.remediation_plan_id,
+                    entityId=plan_id,
                     organizationId=str(organization_id),
                     payload={
                         "execution_id": execution_id,
-                        "incident_id": rec.incident_id,
+                        "incident_id": inc_id,
                         "current_step": step_num,
-                        "total_steps": rec.total_steps,
+                        "total_steps": total_steps,
                         "step_name": step_info.get("name"),
                     },
                 )
             )
 
         # 4. Stage 3: Transition EXECUTING -> VERIFYING (Post-Remediation Health Verification)
-        if not is_valid_remediation_transition(rec.status, RemediationExecutionStatus.VERIFYING.value):
-            logger.error(
-                f"Invalid state transition for execution '{execution_id}': {rec.status} -> VERIFYING"
+        ver_rec = (
+            db.query(RemediationExecutionRecord)
+            .filter(
+                RemediationExecutionRecord.id == execution_id,
+                RemediationExecutionRecord.organization_id == organization_id,
             )
+            .with_for_update()
+            .first()
+        )
+        if not ver_rec:
+            db.rollback()
             return False
+
+        db.refresh(ver_rec)
+        if not is_valid_remediation_transition(ver_rec.status, RemediationExecutionStatus.VERIFYING.value):
+            logger.error(
+                f"Invalid state transition for execution '{execution_id}': {ver_rec.status} -> VERIFYING"
+            )
+            db.rollback()
+            return False
+
+        ver_inc = (
+            db.query(IncidentRecord)
+            .filter(
+                IncidentRecord.id == ver_rec.incident_id,
+                IncidentRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+            .first()
+        )
 
         ver_started = datetime.now(timezone.utc)
         ver_deadline = ver_started + timedelta(seconds=self.verifier.verification_window_seconds)
-        rec.status = RemediationExecutionStatus.VERIFYING.value
-        rec.health_verification_status = HealthVerificationStatus.PENDING.value
-        rec.verification_started_at = ver_started
-        rec.verification_deadline_at = ver_deadline
-        rec.last_heartbeat = ver_started
-
-        if inc:
-            inc.status = "VERIFYING"
-            # Preserve original incident measurements and historical evidence
-
         log_verifying = (
             f"[{ver_started.isoformat()}] [HEALTH VERIFICATION STARTED] "
             f"Observing service health over {self.verifier.verification_window_seconds}s verification window "
             f"(deadline: {ver_deadline.isoformat()})."
         )
-        logs_list.append(log_verifying)
-        rec.execution_logs = "\n".join(logs_list)
-        db.commit()
+        ver_logs_list = (ver_rec.execution_logs or "").splitlines()
+        ver_logs_list.append(log_verifying)
+        updated_ver_logs = "\n".join(ver_logs_list)
 
-        await broker.publish_event(
-            RootGuardEventEnvelope(
-                eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
-                entityType="INCIDENT",
-                entityId=rec.incident_id,
-                organizationId=str(organization_id),
-                payload={"incident_id": rec.incident_id, "status": "VERIFYING"},
+        updated_ver_rows = (
+            db.query(RemediationExecutionRecord)
+            .filter(
+                RemediationExecutionRecord.id == execution_id,
+                RemediationExecutionRecord.organization_id == organization_id,
+                RemediationExecutionRecord.status == RemediationExecutionStatus.EXECUTING.value,
+            )
+            .update(
+                {
+                    "status": RemediationExecutionStatus.VERIFYING.value,
+                    "health_verification_status": HealthVerificationStatus.PENDING.value,
+                    "verification_started_at": ver_started,
+                    "verification_deadline_at": ver_deadline,
+                    "last_heartbeat": ver_started,
+                    "execution_logs": updated_ver_logs,
+                    "updated_at": ver_started,
+                },
+                synchronize_session=False,
             )
         )
+        if updated_ver_rows != 1:
+            db.rollback()
+            return False
+
+        ver_inc_status_changed = False
+        if ver_inc and ver_inc.status != "RESOLVED":
+            ver_inc.status = "VERIFYING"
+            ver_inc_status_changed = True
+            # Preserve original incident measurements and historical evidence
+
+        db.commit()
+
+        if ver_inc_status_changed:
+            await broker.publish_event(
+                RootGuardEventEnvelope(
+                    eventType=RootGuardEventType.INCIDENT_STATUS_CHANGED,
+                    entityType="INCIDENT",
+                    entityId=inc_id,
+                    organizationId=str(organization_id),
+                    payload={"incident_id": inc_id, "status": "VERIFYING"},
+                )
+            )
 
         decision = await self.evaluate_and_finalize_verification(
             db=db,

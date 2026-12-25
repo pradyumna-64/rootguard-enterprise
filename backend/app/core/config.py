@@ -375,6 +375,8 @@ class Settings(BaseSettings):
     REMEDIATION_VERIFICATION_MIN_REQUEST_VOLUME: int = 3
     REMEDIATION_RECONCILIATION_INTERVAL_SECONDS: int = 15
     REMEDIATION_RECONCILIATION_BATCH_SIZE: int = 25
+    REMEDIATION_PENDING_STALE_SECONDS: int = 300
+    REMEDIATION_EXECUTING_STALE_SECONDS: int = 300
 
     @field_validator("REMEDIATION_VERIFICATION_WINDOW_SECONDS")
     @classmethod
@@ -418,6 +420,24 @@ class Settings(BaseSettings):
         if v < 1 or v > 500:
             raise ValueError(
                 "REMEDIATION_RECONCILIATION_BATCH_SIZE must be between 1 and 500."
+            )
+        return v
+
+    @field_validator("REMEDIATION_PENDING_STALE_SECONDS")
+    @classmethod
+    def validate_remediation_pending_stale_seconds(cls, v: int) -> int:
+        if v < 1 or v > 86400:
+            raise ValueError(
+                "REMEDIATION_PENDING_STALE_SECONDS must be between 1 and 86400 seconds."
+            )
+        return v
+
+    @field_validator("REMEDIATION_EXECUTING_STALE_SECONDS")
+    @classmethod
+    def validate_remediation_executing_stale_seconds(cls, v: int) -> int:
+        if v < 1 or v > 86400:
+            raise ValueError(
+                "REMEDIATION_EXECUTING_STALE_SECONDS must be between 1 and 86400 seconds."
             )
         return v
 
