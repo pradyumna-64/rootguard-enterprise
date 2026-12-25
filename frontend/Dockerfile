@@ -13,6 +13,12 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
+# Default to same-origin /api/v1 for production reverse-proxy builds (no localhost hardcoded)
+ARG NEXT_PUBLIC_API_URL=/api/v1
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+# Optional build-time dev rewrite target (unset/empty in production so dev hostnames are never baked in)
+ARG NEXT_DEV_API_ORIGIN=
+ENV NEXT_DEV_API_ORIGIN=$NEXT_DEV_API_ORIGIN
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
@@ -42,6 +48,6 @@ USER nextjs
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:3000/ || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/login || exit 1
 
 CMD ["node", "server.js"]

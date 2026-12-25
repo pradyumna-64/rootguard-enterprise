@@ -1,0 +1,10 @@
+export const LAYOUT = {
+  SIDEBAR_EXPANDED_WIDTH: 280,
+  SIDEBAR_COLLAPSED_WIDTH: 80,
+  TOPBAR_HEIGHT: 64,
+  TOPBAR_SEARCH_WIDTH: 320,
+  MAX_CONTENT_WIDTH: 1400,
+  PAGE_PADDING: 24,
+} as const;
+
+export type LayoutConstant = typeof LAYOUT;

@@ -1,0 +1,29 @@
+# Version control & editor artifacts
+.git/
+.gitignore
+.DS_Store
+Thumbs.db
+
+# Host dependencies and generated Next.js build outputs (must be built cleanly inside Linux container)
+node_modules/
+.next/
+out/
+.turbo/
+.cache/
+tsconfig.tsbuildinfo
+
+# Test & coverage outputs
+coverage/
+
+# Environment & secret files
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+*.tmp
